@@ -1,32 +1,36 @@
+import AppKit
 import SwiftUI
 
 @main
 struct StillframeApp: App {
-    @State private var model = CaptureModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var model: WorkspaceModel
 
     var body: some Scene {
-        WindowGroup("Stillframe") {
-            CaptureWindow()
+        // One workspace window: the camera's preview layer can only be shown in one place,
+        // and the window owns the undo history for the open take.
+        Window("Stillframe", id: "workspace") {
+            WorkspaceWindow()
                 .environment(model)
                 .frame(minWidth: 960, minHeight: 600)
                 .preferredColorScheme(.dark)
         }
         .windowToolbarStyle(.unifiedCompact)
-        .commands {
-            // Standard menus (⌘W, ⌘Q, ⌘Z…) are left untouched; Stillframe adds its own menu.
-            CommandMenu("Capture") {
-                Button("Capture Frame") { model.capture() }
-                    .keyboardShortcut(.return, modifiers: [])
-                    .disabled(!model.canCapture)
-                Button("Return to Live") { model.showLive() }
-                    .keyboardShortcut("l", modifiers: [])
-                    .disabled(model.canvasMode == .live)
-                Divider()
-                Button("Choose Capture Folder…") { model.chooseFolder() }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-                Button("Write Camera Capability Report") { model.writeCapabilityReport() }
-                    .disabled(model.selectedSource?.capabilityReport == nil || model.folder == nil)
-            }
-        }
+        .commands { StillframeCommands(model: model) }
     }
+
+    init() {
+        let model = WorkspaceModel()
+        _model = State(initialValue: model)
+        KeyRouting.zoomIn = { model.zoomTimelineIn() }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        KeyRouting.install()
+    }
+
+    // Single-window app with no unsaved state (every change is on disk at once).
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

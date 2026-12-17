@@ -248,3 +248,8 @@ Each milestone ends with automated tests where they make sense, plus a hands-on 
 - **Test devices:** iPhone 11 (12 MP, no ProRAW) and iPhone 15 Pro (48 MP, ProRAW capable).
 - **Apple account:** free. The companion app must be reinstalled from Xcode every 7 days; the Mac app is unaffected.
 - **Repository:** this folder, `StillFrame`, to be pushed to GitHub.
+
+## 10. Verified on hardware (2026-12-17)
+
+- **Continuity Camera, iPhone 11, macOS 27.0.1:** 8 formats, all 420v, the largest 1920×1440 at up to 60 fps. On **every** format `supportedMaxPhotoDimensions` equals the video size, so stills top out at **1920×1440 (2.8 MP)**. Apple's WWDC22 "up to 12 MP" does not hold on this configuration. Codecs: JPEG and HEVC. `maxPhotoQualityPrioritization`: quality.
+  → Continuity Camera stays supported as a quick-start and preview source, labelled with its real still size. **Full-resolution capture requires the Stillframe Camera companion app.**

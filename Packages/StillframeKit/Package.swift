@@ -9,6 +9,8 @@ let package = Package(
         .library(name: "LinkProtocol", targets: ["LinkProtocol"]),
         .library(name: "LinkTransport", targets: ["LinkTransport"]),
         .library(name: "CameraKit", targets: ["CameraKit"]),
+        .library(name: "ProjectStore", targets: ["ProjectStore"]),
+        .library(name: "FrameCache", targets: ["FrameCache"]),
     ],
     targets: [
         .target(name: "StillframeCore"),
@@ -18,9 +20,15 @@ let package = Package(
         .target(name: "LinkTransport", dependencies: ["LinkProtocol"]),
         // macOS camera sources: mock, Continuity Camera, companion app.
         .target(name: "CameraKit", dependencies: ["StillframeCore", "LinkProtocol", "LinkTransport"]),
+        // Project/scene/take folders on disk, frame operations with undo inverses, journal, Trash.
+        .target(name: "ProjectStore", dependencies: ["StillframeCore", "LinkProtocol"]),
+        // Thumbnail and display-image decoding and caching (ImageIO).
+        .target(name: "FrameCache"),
 
         .testTarget(name: "LinkProtocolTests", dependencies: ["LinkProtocol"]),
         .testTarget(name: "LinkTransportTests", dependencies: ["LinkTransport"]),
         .testTarget(name: "CameraKitTests", dependencies: ["CameraKit"]),
+        .testTarget(name: "ProjectStoreTests", dependencies: ["ProjectStore"]),
+        .testTarget(name: "FrameCacheTests", dependencies: ["FrameCache"]),
     ]
 )

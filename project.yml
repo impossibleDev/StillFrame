@@ -28,6 +28,10 @@ targets:
         product: CameraKit
       - package: StillframeKit
         product: LinkTransport
+      - package: StillframeKit
+        product: ProjectStore
+      - package: StillframeKit
+        product: FrameCache
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.impossible.stillframe.mac
