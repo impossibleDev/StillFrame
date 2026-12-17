@@ -1,0 +1,75 @@
+name: Stillframe
+options:
+  bundleIdPrefix: dev.impossible.stillframe
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # Set your Apple ID team in Signing.xcconfig (not committed) or here.
+    DEVELOPMENT_TEAM: ""
+packages:
+  StillframeKit:
+    path: Packages/StillframeKit
+targets:
+  Stillframe:
+    type: application
+    platform: macOS
+    sources: [Apps/Stillframe-macOS]
+    dependencies:
+      - package: StillframeKit
+        product: StillframeCore
+      - package: StillframeKit
+        product: CameraKit
+      - package: StillframeKit
+        product: LinkTransport
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.impossible.stillframe.mac
+        PRODUCT_NAME: Stillframe
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: Stillframe uses the camera to capture animation frames.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Stillframe connects to the Stillframe Camera app on your iPhone.
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.graphics-design
+        INFOPLIST_KEY_NSHumanReadableCopyright: ""
+        CODE_SIGN_ENTITLEMENTS: Apps/Stillframe-macOS/Stillframe.entitlements
+    info:
+      path: Apps/Stillframe-macOS/Info.plist
+      properties:
+        NSCameraUseContinuityCameraDeviceType: true
+        NSBonjourServices: [_stillframe._tcp]
+  StillframeCamera:
+    type: application
+    platform: iOS
+    sources: [Apps/StillframeCamera-iOS]
+    dependencies:
+      - package: StillframeKit
+        product: LinkProtocol
+      - package: StillframeKit
+        product: LinkTransport
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.impossible.stillframe.camera
+        PRODUCT_NAME: Stillframe Camera
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: Stillframe Camera captures animation frames for Stillframe on your Mac.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Stillframe Camera sends the live preview and photos to Stillframe on your Mac.
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait"
+    info:
+      path: Apps/StillframeCamera-iOS/Info.plist
+      properties:
+        NSBonjourServices: [_stillframe._tcp]
+        UIApplicationSupportsIndirectInputEvents: true
