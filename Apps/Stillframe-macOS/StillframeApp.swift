@@ -8,7 +8,7 @@ struct StillframeApp: App {
 
     var body: some Scene {
         // One workspace window: the camera's preview layer can only be shown in one place,
-        // and the window owns the undo history for the open take.
+        // and the window owns the undo history for the open project (every take and scene).
         Window("Stillframe", id: "workspace") {
             WorkspaceWindow()
                 .environment(model)
@@ -28,6 +28,8 @@ struct StillframeApp: App {
             model.stopPlayback()
             return true
         }
+        KeyRouting.cancelRename = { model.cancelRename() }
+        KeyRouting.deleteInExplorer = { model.moveExplorerSelectionToTrash() }
     }
 }
 
@@ -36,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         KeyRouting.install()
     }
 
-    // Single-window app with no unsaved state (every change is on disk at once).
+    // Single-window app with no unsaved state (every change is on disk at once). Closing the
+    // window quits; the model closes the project (final snapshot, session lock) on willTerminate.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

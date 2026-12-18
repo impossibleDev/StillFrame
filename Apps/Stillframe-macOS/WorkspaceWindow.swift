@@ -4,9 +4,44 @@ import FrameCache
 import ProjectStore
 import SwiftUI
 
+/// The window: Scene Explorer sidebar, and the workspace (canvas, transport, strip) as detail.
+///
+/// Room is left for later milestones: the M5 inspector attaches to the detail column with
+/// `.inspector(isPresented:)` (its toggle goes in the trailing toolbar group), and the Scene /
+/// Sequence view switcher goes in the toolbar's `.principal` slot.
 struct WorkspaceWindow: View {
     @Environment(WorkspaceModel.self) private var model
     @Environment(\.undoManager) private var undoManager
+    @State private var columnVisibility = NavigationSplitViewVisibility.all
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            SceneExplorer()
+                .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 360)
+        } detail: {
+            WorkspaceDetail()
+                .toolbar {
+                    ToolbarItem(placement: .navigation) { SourcePicker() }
+                    ToolbarItem(placement: .primaryAction) {
+                        if let source = model.selectedSource { ConnectionChip(state: source.connectionState) }
+                    }
+                }
+        }
+        .navigationTitle(model.projectName ?? "Stillframe")
+        .navigationSubtitle(model.currentTitle)
+        .onAppear {
+            model.undoManager = undoManager
+            model.startSelected()
+            #if DEBUG
+            PlaybackBenchmark.startIfRequested(model: model)
+            #endif
+        }
+        .onChange(of: undoManager) { _, newValue in model.undoManager = newValue }
+    }
+}
+
+private struct WorkspaceDetail: View {
+    @Environment(WorkspaceModel.self) private var model
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,26 +56,13 @@ struct WorkspaceWindow: View {
             }
         }
         .background(Theme.chrome)
-        .toolbar {
-            ToolbarItem(placement: .navigation) { SourcePicker() }
-            ToolbarItem(placement: .primaryAction) {
-                if let source = model.selectedSource { ConnectionChip(state: source.connectionState) }
-            }
-        }
-        .onAppear {
-            model.undoManager = undoManager
-            model.startSelected()
-            #if DEBUG
-            PlaybackBenchmark.startIfRequested(model: model)
-            #endif
-        }
-        .onChange(of: undoManager) { _, newValue in model.undoManager = newValue }
     }
 }
 
 enum Theme {
     static let chrome = Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 1))
     static let strip = Color(nsColor: NSColor(calibratedWhite: 0.085, alpha: 1))
+    static let sidebar = Color(nsColor: NSColor(calibratedWhite: 0.095, alpha: 1))
     static let canvas = Color(nsColor: NSColor(calibratedWhite: 0.06, alpha: 1))
     static let hairline = Color.white.opacity(0.08)
     static let live = Color(nsColor: nsLive)
@@ -196,37 +218,48 @@ private struct StatusToast: View {
     }
 }
 
-/// Non-blocking notice, shown once after opening a take whose folder and metadata disagreed.
+/// Non-blocking notice after opening a project or take whose folders disagreed with their
+/// metadata, or whose previous session did not end normally.
 private struct ReconciliationBanner: View {
     @Environment(WorkspaceModel.self) private var model
     @State private var expanded = false
 
     var body: some View {
-        if let report = model.reconciliationNotice {
+        let project = model.projectNotice
+        let take = model.reconciliationNotice
+        if project != nil || take != nil {
+            let lines = (project.map(Self.lines) ?? []) + (take.map(Self.lines) ?? [])
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "wrench.and.screwdriver")
+                    Image(systemName: Self.icon(project: project))
                         .foregroundStyle(.yellow)
-                    Text("The take folder was repaired when it was opened")
+                    Text(Self.title(project: project, take: take))
                         .font(.system(size: 12, weight: .semibold))
                     Spacer(minLength: 12)
-                    Button(expanded ? "Hide Details" : "Details") { expanded.toggle() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Theme.secondaryText)
-                    Button { model.reconciliationNotice = nil } label: { Image(systemName: "xmark") }
+                    if !lines.isEmpty {
+                        Button(expanded ? "Hide Details" : "Details") { expanded.toggle() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.secondaryText)
+                    }
+                    Button {
+                        model.projectNotice = nil
+                        model.reconciliationNotice = nil
+                    } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain)
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(Theme.secondaryText)
                         .help("Dismiss")
                 }
-                Text(Self.summary(report))
+                let summary = [project.map(Self.summary), take.map(Self.summary)].compactMap { $0 }.filter { !$0.isEmpty }
+                Text(summary.joined(separator: " · "))
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                 if expanded {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Self.lines(report), id: \.self) { line in
+                            ForEach(lines, id: \.self) { line in
                                 Text(line).font(.system(size: 11).monospacedDigit())
                             }
                         }
@@ -244,9 +277,59 @@ private struct ReconciliationBanner: View {
         }
     }
 
+    static func icon(project: ProjectReconciliationReport?) -> String {
+        if project?.openElsewhere == true { return "exclamationmark.triangle" }
+        if project?.previousSessionCrashed == true { return "exclamationmark.arrow.circlepath" }
+        return "wrench.and.screwdriver"
+    }
+
+    static func title(project: ProjectReconciliationReport?, take: ReconciliationReport?) -> String {
+        if project?.openElsewhere == true { return "This project is open in another Stillframe session" }
+        if project?.previousSessionCrashed == true { return "Stillframe didn’t quit normally last time" }
+        if project != nil { return "The project folder was repaired when it was opened" }
+        return "The take folder was repaired when it was opened"
+    }
+
+    private static func count(_ n: Int, _ one: String, _ many: String) -> String { n == 1 ? "1 \(one)" : "\(n) \(many)" }
+
+    static func summary(_ report: ProjectReconciliationReport) -> String {
+        var parts: [String] = []
+        if report.openElsewhere {
+            parts.append("changes made in both places can conflict; close the other session before continuing")
+        }
+        if report.previousSessionCrashed { parts.append("the project was checked against the files on disk") }
+        if !report.adoptedScenes.isEmpty, !report.builtNewIndex {
+            parts.append(count(report.adoptedScenes.count, "scene folder", "scene folders") + " found with no entry (added)")
+        }
+        if !report.adoptedTakes.isEmpty, !report.builtNewIndex {
+            parts.append(count(report.adoptedTakes.count, "take folder", "take folders") + " found with no entry (added)")
+        }
+        if !report.missingScenes.isEmpty {
+            parts.append(count(report.missingScenes.count, "scene is", "scenes are") + " missing on disk (dropped)")
+        }
+        if !report.missingTakes.isEmpty {
+            parts.append(count(report.missingTakes.count, "take is", "takes are") + " missing on disk (dropped)")
+        }
+        if !report.corruptFilesRebuilt.isEmpty {
+            parts.append(count(report.corruptFilesRebuilt.count, "unreadable metadata file", "unreadable metadata files")
+                         + " set aside and rebuilt")
+        }
+        if report.recoveredJournal { parts.append("an interrupted scene or take operation was completed or rolled back") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func lines(_ report: ProjectReconciliationReport) -> [String] {
+        // A first-time index adopts every folder by design; listing them would be noise.
+        (report.builtNewIndex ? [] : report.adoptedScenes.sorted().map { "+ \($0)  scene adopted from disk" })
+            + (report.builtNewIndex ? [] : report.adoptedTakes.sorted().map { "+ \($0)  take adopted from disk" })
+            + report.missingScenes.sorted().map { "− \($0)  scene missing, dropped" }
+            + report.missingTakes.sorted().map { "− \($0)  take missing, dropped" }
+            + report.corruptFilesRebuilt.sorted().map { "! \($0)  unreadable, set aside and rebuilt" }
+            + (report.recoveredJournal ? ["Recovered an interrupted project operation from the journal"] : [])
+    }
+
     static func summary(_ report: ReconciliationReport) -> String {
         var parts: [String] = []
-        func count(_ n: Int, _ one: String, _ many: String) -> String { n == 1 ? "1 \(one)" : "\(n) \(many)" }
         if !report.addedFromDisk.isEmpty {
             parts.append(count(report.addedFromDisk.count, "file found with no entry", "files found with no entry") + " (added)")
         }
@@ -301,7 +384,8 @@ private struct TransportBar: View {
             .help(model.projectRoot?.path ?? "Choose a project folder (⌘O)")
 
             if model.hasProject {
-                Text("Scene 1 › take_01 · \(model.frameCount) \(model.frameCount == 1 ? "frame" : "frames")")
+                Text("\(model.currentScene?.name ?? "") › \(model.currentTakeRecord?.name ?? "") · "
+                     + "\(model.frameCount) \(model.frameCount == 1 ? "frame" : "frames")")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(Theme.secondaryText)
                     .lineLimit(1)
@@ -585,7 +669,7 @@ private struct NoProjectStrip: View {
             Image(systemName: "film.stack").font(.system(size: 18, weight: .light))
             VStack(alignment: .leading, spacing: 2) {
                 Text("No project open").font(.system(size: 12, weight: .semibold))
-                Text("Choose a folder for this film. Frames are saved in \(WorkspaceModel.takeRelativePath).")
+                Text("Choose a folder for this film. Its scenes and takes are kept inside it.")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondaryText)
             }

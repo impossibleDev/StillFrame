@@ -42,8 +42,32 @@ protocol PlayheadFollowing: AnyObject {
     func setPlayhead(_ index: Int?)
 }
 
-/// The project workspace: camera sources, the open project's take, selection and undoable
-/// frame operations. M2 uses one fixed take; M4 adds the scene/take explorer.
+/// An entry in the Scene Explorer: a scene row or one of its take rows.
+enum ExplorerItem: Hashable, Sendable {
+    case scene(UUID)
+    case take(TakeLocation)
+
+    var sceneID: UUID {
+        switch self {
+        case .scene(let id): id
+        case .take(let location): location.sceneID
+        }
+    }
+}
+
+/// An inline rename in progress in the Scene Explorer.
+struct RenameState: Equatable {
+    let item: ExplorerItem
+    var draft: String
+}
+
+/// The project workspace: camera sources, the open project (scenes and takes), the current take,
+/// selection, and undoable frame and project operations.
+///
+/// Undo: frame and project operations share the window's UndoManager. Every registration
+/// captures the take's `TakeLocation` (ids), never a `TakeStore`, so it survives take switches and
+/// scene renames (which move folders). Undoing a frame operation of another take switches to that
+/// take first, visibly, then applies it.
 @MainActor
 @Observable
 final class WorkspaceModel {
@@ -61,17 +85,28 @@ final class WorkspaceModel {
         let isError: Bool
     }
 
-    nonisolated static let takeRelativePath = "Scenes/Scene 1/takes/take_01"
+    /// Where the take ends up after a project operation (first valid candidate wins).
+    enum ProjectSelectionPolicy {
+        /// The take the operation suggests (new / duplicated scene or take), else the current one.
+        case applied
+        /// Stay on the current take if it still exists (rename, move, deleting another item).
+        case keepCurrent
+    }
+
     nonisolated static let projectDefaultsKey = "projectFolder"
     nonisolated static let stripHeightDefaultsKey = "timelineThumbnailHeight"
     nonisolated static let stripHeightRange: ClosedRange<Double> = 48...160
+    nonisolated static let snapshotTimerInterval: Duration = .seconds(60)
 
     let registry: CameraSourceRegistry
     let cache = FrameImageCache()
     let playback: PlaybackController
     var selectedSourceID: String?
 
-    private(set) var projectRoot: URL?
+    /// The open project. Its scenes and takes are the Scene Explorer.
+    private(set) var document: ProjectDocument?
+    /// The take shown in the workspace (`store`), mirrored to `document.current`.
+    private(set) var currentTake: TakeLocation?
     private(set) var store: TakeStore?
     /// Mirror of `store.frames` with cache keys, rebuilt after every change.
     private(set) var items: [FrameItem] = []
@@ -87,12 +122,24 @@ final class WorkspaceModel {
     /// Still format for captures. HEIC by default; other formats become a setting later.
     var preferredFormat: StillFormat = .heic
     var message: StatusMessage?
-    /// Shown once after opening a take whose folder disagreed with its metadata.
+    /// Shown once per take after opening it, if its folder disagreed with its metadata.
     var reconciliationNotice: ReconciliationReport?
+    /// Shown after opening a project whose folders disagreed with project.json / scene.json, or
+    /// whose previous session did not end normally.
+    var projectNotice: ProjectReconciliationReport?
     /// The open take's playback and onion-skin settings (saved to take.json shortly after a change).
     private(set) var settings = TakeSettings()
     /// Bumped when display images must be requested again (new size or colour space).
     private(set) var displayGeneration = 0
+
+    // Scene Explorer state.
+    /// The highlighted row. Selecting a take row switches to that take.
+    private(set) var explorerSelection: ExplorerItem?
+    /// Scenes whose takes are hidden (new scenes start expanded).
+    var collapsedScenes: Set<UUID> = []
+    var rename: RenameState?
+    /// Bumped whenever frame counts of takes other than the current one may have changed.
+    private(set) var explorerRevision = 0
 
     /// The window's undo manager, set by the window when it appears.
     @ObservationIgnored weak var undoManager: UndoManager?
@@ -107,7 +154,11 @@ final class WorkspaceModel {
     /// Display size / colour space that arrived during playback (applying it clears decoded images).
     @ObservationIgnored private var pendingDisplayTarget: (maxPixel: Int, colorSpace: CGColorSpace?)?
     @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
     @ObservationIgnored private var terminateObserver: NSObjectProtocol?
+    /// Takes whose reconciliation report was already shown this session.
+    @ObservationIgnored private var reportedTakes: Set<UUID> = []
+    @ObservationIgnored private var documentIsClosed = false
 
     init() {
         #if DEBUG
@@ -134,7 +185,7 @@ final class WorkspaceModel {
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.saveSettingsNow() }
+            MainActor.assumeIsolated { self?.closeProject() }
         }
     }
 
@@ -166,7 +217,28 @@ final class WorkspaceModel {
     var isPlaying: Bool { playback.isPlaying }
     var canDuplicate: Bool { store != nil && selection.singleFrame != nil }
     var canDelete: Bool { store != nil && !selection.frames.isEmpty }
+    /// A take is open (frame commands, capture and playback need one).
     var hasProject: Bool { store != nil }
+    var hasDocument: Bool { document != nil }
+    var projectRoot: URL? { document?.root }
+    var projectName: String? { document?.name }
+
+    var currentScene: SceneRecord? { currentTake.flatMap { document?.scene($0.sceneID) } }
+    var currentTakeRecord: TakeRecord? {
+        guard let currentTake, let scene = currentScene else { return nil }
+        return scene.takes.first { $0.id == currentTake.takeID }
+    }
+    /// "Scene 1 — Take 2" (window subtitle, sidebar header).
+    var currentTitle: String {
+        guard let scene = currentScene, let take = currentTakeRecord else { return "" }
+        return "\(scene.name) — \(take.name)"
+    }
+
+    func title(of location: TakeLocation) -> String {
+        guard let scene = document?.scene(location.sceneID),
+              let take = scene.takes.first(where: { $0.id == location.takeID }) else { return "another take" }
+        return "\(scene.name) — \(take.name)"
+    }
 
     /// Width / height of the take's frames, for strip tiles. 4:3 until a frame says otherwise.
     var frameAspect: Double {
@@ -225,47 +297,224 @@ final class WorkspaceModel {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Open Project"
-        panel.message = "Choose a project folder. Frames are saved in \(Self.takeRelativePath)."
+        panel.message = "Choose a project folder. Its scenes and takes are kept in the Scenes folder inside it."
         if let projectRoot { panel.directoryURL = projectRoot.deletingLastPathComponent() }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         openProject(at: url)
     }
 
+    /// Opens (or creates) the project at `root` and reopens its last take. M2/M3 projects (a bare
+    /// `Scenes/Scene 1/takes/take_01`) open through the document's adoption.
     func openProject(at root: URL) {
-        let directory = root.appendingPathComponent(Self.takeRelativePath, isDirectory: true)
         interruptPlayback()
         saveSettingsNow()
+        let previousRoot = document?.root
+        // Release the previous project (final snapshot, session lock) before taking the new one's.
+        closeDocument()
         do {
-            let store = try TakeStore(directory: directory)
-            undoManager?.removeAllActions(withTarget: self)
-            cache.removeAll()
-            projectRoot = root
-            self.store = store
-            settings = store.settings
-            selection = .live
-            rebuildItems()
-            reconciliationNotice = store.reconciliation.isClean ? nil : store.reconciliation
+            let document = try ProjectDocument(root: root)
+            installDocument(document)
             UserDefaults.standard.set(root.path, forKey: Self.projectDefaultsKey)
         } catch {
             show("Could not open \(root.lastPathComponent): \(error.localizedDescription)", error: true)
+            if let previousRoot, previousRoot.standardizedFileURL != root.standardizedFileURL,
+               let document = try? ProjectDocument(root: previousRoot) {
+                installDocument(document)
+            } else {
+                clearDocument()
+            }
         }
     }
 
-    /// Re-reads the take from disk (disk wins). Undo history is cleared: it may no longer apply.
-    func reloadTake() {
-        guard let store else { return }
+    private func installDocument(_ document: ProjectDocument) {
+        undoManager?.removeAllActions(withTarget: self)
+        cache.removeAll()
+        self.document = document
+        documentIsClosed = false
+        store = nil
+        currentTake = nil
+        keysByID = [:]
+        items = []
+        selection = .live
+        rename = nil
+        reportedTakes = []
+        reconciliationNotice = nil
+        projectNotice = Self.noticeWorthy(document.reconciliation)
+        explorerRevision += 1
+        if let location = firstValid([document.current]) {
+            activateReporting(location)
+        }
+        startSnapshotTimer()
+    }
+
+    /// The report, if it is worth a banner. A project index built for the first time (a new
+    /// project, or an M2/M3 project opening through adoption) adopts every folder; that alone is
+    /// expected and not shown.
+    private static func noticeWorthy(_ report: ProjectReconciliationReport) -> ProjectReconciliationReport? {
+        guard !report.isClean else { return nil }
+        if report.builtNewIndex {
+            var rest = report
+            rest.adoptedScenes = []
+            rest.adoptedTakes = []
+            if rest.isClean { return nil }
+        }
+        return report
+    }
+
+    private func clearDocument() {
+        document = nil
+        store = nil
+        currentTake = nil
+        keysByID = [:]
+        items = []
+        selection = .live
+        explorerSelection = nil
+        rename = nil
+        projectNotice = nil
+        reconciliationNotice = nil
+        undoManager?.removeAllActions(withTarget: self)
+    }
+
+    /// Quit / window close: pending settings, a final snapshot, and the session lock released.
+    func closeProject() {
+        interruptPlayback()
+        saveSettingsNow()
+        closeDocument()
+    }
+
+    private func closeDocument() {
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        guard let document, !documentIsClosed else { return }
+        documentIsClosed = true
+        document.close()
+    }
+
+    private func startSnapshotTimer() {
+        snapshotTask?.cancel()
+        snapshotTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.snapshotTimerInterval)
+                guard !Task.isCancelled, let self, !self.documentIsClosed else { return }
+                self.document?.snapshotIfNeeded()
+            }
+        }
+    }
+
+    /// Re-reads the project and the open take from disk (disk wins). Undo history is cleared: it
+    /// may no longer apply.
+    func reloadFromDisk() {
+        guard let document else { return }
         interruptPlayback()
         saveSettingsNow()
         do {
-            try store.reload()
+            try document.reload()
             undoManager?.removeAllActions(withTarget: self)
-            settings = store.settings
-            rebuildItems()
-            selection = clamped(selection)
-            reconciliationNotice = store.reconciliation.isClean ? nil : store.reconciliation
+            explorerRevision += 1
+            projectNotice = Self.noticeWorthy(document.reconciliation)
+            guard let location = firstValid([currentTake]) else {
+                store = nil
+                currentTake = nil
+                items = []
+                selection = .live
+                return
+            }
+            try activate(location)
+            if let store {
+                try store.reload()
+                settings = store.settings
+                rebuildItems()
+                selection = clamped(selection)
+                reconciliationNotice = store.reconciliation.isClean ? nil : store.reconciliation
+            }
         } catch {
             show(error.localizedDescription, error: true)
         }
+    }
+
+    // MARK: Takes
+
+    /// True if the location names a scene and take of the open project.
+    func isValid(_ location: TakeLocation) -> Bool {
+        document?.scene(location.sceneID)?.takes.contains { $0.id == location.takeID } ?? false
+    }
+
+    /// The first candidate that exists, else the project's first take.
+    private func firstValid(_ candidates: [TakeLocation?]) -> TakeLocation? {
+        if let match = candidates.lazy.compactMap({ $0 }).first(where: isValid) { return match }
+        guard let scene = document?.scenes.first(where: { !$0.takes.isEmpty }), let take = scene.takes.first else {
+            return nil
+        }
+        return TakeLocation(sceneID: scene.id, takeID: take.id)
+    }
+
+    /// A click (or arrow key) in the Scene Explorer.
+    func selectInExplorer(_ item: ExplorerItem?) {
+        guard item != explorerSelection else { return }
+        if rename != nil, rename?.item != item { rename = nil }
+        explorerSelection = item
+        if case .take(let location) = item, location != currentTake {
+            switchTake(to: location)
+        }
+    }
+
+    /// Re-applies the explorer selection once the list is on screen. A selection that SwiftUI hands
+    /// to the sidebar's outline view before its disclosure groups are laid out is never cleared
+    /// again (it stays drawn as a second, grey selection), so the list starts with none and gets it
+    /// on the next turn.
+    func reapplyExplorerSelection() async {
+        let item = explorerSelection
+        explorerSelection = nil
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(50))
+        if explorerSelection == nil { explorerSelection = item }
+    }
+
+    func switchTake(to location: TakeLocation) {
+        guard location != currentTake else { return }
+        activateReporting(location)
+    }
+
+    private func activateReporting(_ location: TakeLocation) {
+        do { try activate(location) } catch {
+            show("Couldn’t open \(title(of: location)): \(error.localizedDescription)", error: true)
+        }
+    }
+
+    /// Makes `location` the open take: stops playback, saves the old take's settings, swaps the
+    /// store and resets the selection to live. Calling it for the open take picks up a fresh store
+    /// when its folder moved (scene rename, undo), keeping the selection and the cached images.
+    ///
+    /// The image cache is left alone: keys are (url, contentVersion), so another take's images can
+    /// never be confused with this one's, and they age out of the LRU (switching back is instant).
+    private func activate(_ location: TakeLocation) throws {
+        guard let document else { return }
+        let newStore = try document.takeStore(for: location)
+        let sameTake = location == currentTake
+        if sameTake, newStore === store { return }
+        interruptPlayback()
+        saveSettingsNow()
+        if !sameTake {
+            // Other frame ids: nothing to move or invalidate (see rebuildItems).
+            keysByID = [:]
+        }
+        store = newStore
+        currentTake = location
+        settings = newStore.settings
+        if !sameTake {
+            selection = .live
+            explorerSelection = .take(location)
+            collapsedScenes.remove(location.sceneID)
+        }
+        rebuildItems()
+        if sameTake { selection = clamped(selection) }
+        if !reportedTakes.contains(location.takeID) {
+            reportedTakes.insert(location.takeID)
+            reconciliationNotice = newStore.reconciliation.isClean ? nil : newStore.reconciliation
+        } else if !sameTake {
+            reconciliationNotice = nil
+        }
+        if document.current != location { document.current = location }
     }
 
     private func rebuildItems() {
@@ -286,7 +535,8 @@ final class WorkspaceModel {
         // Keys are exact ((url, contentVersion) never names two images), so nothing cached is ever
         // wrong and no blanket invalidation is needed:
         // - renumbered frames (same content, new file name) have their images re-filed under the
-        //   new key, so an insert or delete decodes nothing again;
+        //   new key, so an insert or delete decodes nothing again; the same happens when the take's
+        //   folder moves (scene rename);
         // - frames that were removed or got new content are dropped early, to free memory, but only
         //   when no current frame uses that file name (invalidate(url:) drops every key of a URL);
         //   otherwise their stale keys just age out of the LRU.
@@ -305,6 +555,213 @@ final class WorkspaceModel {
         if items != newItems { items = newItems }
     }
 
+    // MARK: Project operations (Scene Explorer)
+
+    func newScene() {
+        runProject(.createScene(name: nil), selecting: .applied)
+    }
+
+    /// A new, empty take in `sceneID` (default: the current scene), which becomes the open take.
+    func newTake(in sceneID: UUID? = nil) {
+        guard let sceneID = sceneID ?? currentTake?.sceneID ?? document?.scenes.first?.id else { return }
+        runProject(.createTake(in: sceneID), selecting: .applied)
+    }
+
+    func duplicate(_ item: ExplorerItem) {
+        switch item {
+        case .scene(let id): runProject(.duplicateScene(id), selecting: .applied)
+        case .take(let location): runProject(.duplicateTake(location.takeID, in: location.sceneID), selecting: .applied)
+        }
+    }
+
+    /// Moves a scene or take to the Trash (undoable). A project keeps at least one scene, and a
+    /// scene at least one take.
+    func moveToTrash(_ item: ExplorerItem) {
+        guard canMoveToTrash(item) else { return }
+        switch item {
+        case .scene(let id): runProject(.deleteScene(id), selecting: .keepCurrent)
+        case .take(let location): runProject(.deleteTake(location.takeID, in: location.sceneID), selecting: .keepCurrent)
+        }
+    }
+
+    func canMoveToTrash(_ item: ExplorerItem) -> Bool {
+        guard let document else { return false }
+        switch item {
+        case .scene: return document.scenes.count > 1
+        case .take(let location): return (document.scene(location.sceneID)?.takes.count ?? 0) > 1
+        }
+    }
+
+    /// ⌫ while the Scene Explorer has keyboard focus.
+    func moveExplorerSelectionToTrash() -> Bool {
+        guard rename == nil, let item = explorerSelection else { return false }
+        if canMoveToTrash(item) {
+            moveToTrash(item)
+        } else {
+            NSSound.beep()
+        }
+        return true
+    }
+
+    /// List reordering (`onMove` offsets: `destination` counts positions before the move).
+    func moveScenes(from source: IndexSet, to destination: Int) {
+        guard let document, source.count == 1, let from = source.first, document.scenes.indices.contains(from) else { return }
+        let target = destination > from ? destination - 1 : destination
+        guard target != from else { return }
+        runProject(.moveScene(document.scenes[from].id, to: target), selecting: .keepCurrent)
+    }
+
+    func name(of item: ExplorerItem) -> String? {
+        switch item {
+        case .scene(let id): document?.scene(id)?.name
+        case .take(let location): document?.scene(location.sceneID)?.takes.first { $0.id == location.takeID }?.name
+        }
+    }
+
+    func beginRename(_ item: ExplorerItem) {
+        guard let name = name(of: item) else { return }
+        rename = RenameState(item: item, draft: name)
+    }
+
+    func cancelRename() -> Bool {
+        guard rename != nil else { return false }
+        rename = nil
+        return true
+    }
+
+    /// Return or loss of focus in the rename field. Empty or unchanged names change nothing.
+    func commitRename() {
+        guard let rename else { return }
+        self.rename = nil
+        let newName = rename.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty, newName != name(of: rename.item) else { return }
+        switch rename.item {
+        case .scene(let id): runProject(.renameScene(id, to: newName), selecting: .keepCurrent)
+        case .take(let location):
+            runProject(.renameTake(location.takeID, in: location.sceneID, to: newName), selecting: .keepCurrent)
+        }
+    }
+
+    private func runProject(_ operation: ProjectOperation, selecting policy: ProjectSelectionPolicy) {
+        do { try performProject(operation, selecting: policy) } catch {
+            show(error.localizedDescription, error: true)
+        }
+    }
+
+    /// Applies a project operation and registers its inverse (by ids, like frame operations).
+    /// Afterwards the open take follows `policy`; undo and redo go to the take the operation
+    /// suggests, else back to the take that was open before.
+    private func performProject(_ operation: ProjectOperation, selecting policy: ProjectSelectionPolicy,
+                                actionName: String? = nil, fallback: TakeLocation? = nil) throws {
+        guard let document else { return }
+        interruptPlayback()
+        saveSettingsNow()
+        let name = actionName ?? operation.actionName
+        let before = currentTake
+        let applied = try document.apply(operation)
+        explorerRevision += 1
+        let candidates: [TakeLocation?] = switch policy {
+        case .applied: [applied.selection, fallback, currentTake]
+        case .keepCurrent: [currentTake, fallback, applied.selection]
+        }
+        if let target = firstValid(candidates) {
+            activateReporting(target)
+        } else {
+            store = nil
+            currentTake = nil
+            rebuildItems()
+            selection = .live
+        }
+        if let item = explorerSelection, !exists(item) { explorerSelection = currentTake.map(ExplorerItem.take) }
+        guard let undoManager else { return }
+        let inverse = applied.inverse
+        undoManager.registerUndo(withTarget: self) { model in
+            MainActor.assumeIsolated {
+                model.performProjectFromUndoManager(inverse, actionName: name, returningTo: before)
+            }
+        }
+        undoManager.setActionName(name)
+    }
+
+    private func performProjectFromUndoManager(_ operation: ProjectOperation, actionName: String,
+                                               returningTo location: TakeLocation?) {
+        guard document != nil else { return }
+        do {
+            try performProject(operation, selecting: .applied, actionName: actionName, fallback: location)
+        } catch {
+            // e.g. the Trash was emptied: the scene or take can't come back. Say so, then resync.
+            show("Couldn’t \(undoVerb) \(actionName): \(error.localizedDescription)", error: true)
+            reloadAfterFailedUndo()
+        }
+    }
+
+    private func exists(_ item: ExplorerItem) -> Bool {
+        switch item {
+        case .scene(let id): document?.scene(id) != nil
+        case .take(let location): isValid(location)
+        }
+    }
+
+    private var undoVerb: String { undoManager?.isRedoing == true ? "redo" : "undo" }
+
+    /// After a failed undo/redo the project or take may be partly changed: disk wins.
+    private func reloadAfterFailedUndo() {
+        guard let document else { return }
+        try? document.reload()
+        explorerRevision += 1
+        if let location = firstValid([currentTake]) {
+            activateReporting(location)
+            try? store?.reload()
+        } else {
+            store = nil
+            currentTake = nil
+        }
+        rebuildItems()
+        selection = clamped(selection)
+    }
+
+    // MARK: Backup
+
+    var mirrorFolder: String? { document?.backup.mirrorFolder }
+
+    func chooseMirrorFolder() {
+        guard let document else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Use as Mirror"
+        panel.message = "New and retaken frames are also copied to this folder, under the same paths as in the project."
+        if let current = document.backup.mirrorFolder { panel.directoryURL = URL(fileURLWithPath: current) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let rootPath = document.root.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard path != rootPath, !path.hasPrefix(rootPath + "/"), !rootPath.hasPrefix(path + "/") else {
+            show("The mirror folder must be outside the project folder", error: true)
+            return
+        }
+        var backup = document.backup
+        backup.mirrorFolder = path
+        do {
+            try document.updateBackup(backup)
+            show("Backup mirror: \(url.lastPathComponent)", error: false)
+        } catch {
+            show("Couldn’t set the backup mirror: \(error.localizedDescription)", error: true)
+        }
+    }
+
+    func clearMirrorFolder() {
+        guard let document, document.backup.mirrorFolder != nil else { return }
+        var backup = document.backup
+        backup.mirrorFolder = nil
+        do {
+            try document.updateBackup(backup)
+            show("Backup mirror cleared", error: false)
+        } catch {
+            show(error.localizedDescription, error: true)
+        }
+    }
+
     // MARK: Capture
 
     func capture() { startCapture(retaking: nil) }
@@ -314,18 +771,21 @@ final class WorkspaceModel {
         startCapture(retaking: record.id)
     }
 
+    /// The frame is saved into the take that was open when the shutter fired, even if the user
+    /// switched takes meanwhile (the store is looked up again by id, in case its folder moved).
     private func startCapture(retaking frameID: UUID?) {
         interruptPlayback()
-        guard canCapture, let source = selectedSource, let store, let root = projectRoot else { return }
+        guard canCapture, let source = selectedSource, let document, let location = currentTake else { return }
         let format = captureFormat(for: source)
         isCapturing = true
         Task {
             defer { isCapturing = false }
             do {
                 let photo = try await source.capturePhoto(format: format)
-                guard self.store === store else {
-                    throw CameraError.captureFailed("The project changed while capturing; the frame was not saved")
+                guard self.document === document, !documentIsClosed, isValid(location) else {
+                    throw CameraError.captureFailed("The project or take changed while capturing; the frame was not saved")
                 }
+                let store = try document.takeStore(for: location)
                 let incoming = IncomingFrame(data: photo.data, format: photo.format, dimensions: photo.dimensions,
                                              capturedAt: photo.capturedAt, settings: photo.settings)
                 let operation: FrameOperation
@@ -338,11 +798,18 @@ final class WorkspaceModel {
                 } else {
                     operation = .capture(incoming)
                 }
-                try perform(operation)
-                if let report = source.capabilityReport { try? CapabilityReportWriter.write(report, toProject: root) }
-                let name = frameID.flatMap { id in store.frames.first { $0.id == id } }?.fileName
-                    ?? store.frames.last?.fileName ?? "frame"
-                show("Saved \(name) — \(photo.dimensions) (\(String(format: "%.1f", photo.dimensions.megapixels)) MP)", error: false)
+                try perform(operation, in: location)
+                if let report = source.capabilityReport { try? CapabilityReportWriter.write(report, toProject: document.root) }
+                let saved = try document.takeStore(for: location)
+                let record = frameID.flatMap { id in saved.frames.first { $0.id == id } } ?? saved.frames.last
+                var text = "Saved \(record?.fileName ?? "frame") — \(photo.dimensions) "
+                    + "(\(String(format: "%.1f", photo.dimensions.megapixels)) MP)"
+                if location != currentTake { text += " to \(title(of: location))" }
+                if let record, let mirrorError = document.mirror(frameURL: saved.url(of: record)) {
+                    show(text + " · backup mirror copy failed: \(mirrorError.localizedDescription)", error: true)
+                } else {
+                    show(text, error: false)
+                }
             } catch {
                 show(error.localizedDescription, error: true)
             }
@@ -374,42 +841,62 @@ final class WorkspaceModel {
     }
 
     private func run(_ operation: FrameOperation) {
-        do { try perform(operation) } catch {
+        guard let currentTake else { return }
+        do { try perform(operation, in: currentTake) } catch {
             show(error.localizedDescription, error: true)
         }
     }
 
-    /// Applies an operation and registers its inverse. Undoing restores the selection from before
-    /// the operation; redoing (the inverse's inverse, registered while undoing) restores the one after.
-    private func perform(_ operation: FrameOperation, actionName: String? = nil,
+    /// Applies an operation to a take and registers its inverse, by take id. Undoing restores the
+    /// selection from before the operation; redoing (the inverse's inverse, registered while
+    /// undoing) restores the one after. A take other than the open one (a capture that finished
+    /// after a switch) is changed without touching the workspace.
+    private func perform(_ operation: FrameOperation, in location: TakeLocation, actionName: String? = nil,
                          selectionAfter: FrameSelection? = nil) throws {
-        guard let store else { return }
+        guard let document else { return }
         interruptPlayback()
         let name = actionName ?? operation.actionName
-        let before = selection
-        let applied = try store.apply(operation)
-        rebuildItems()
-        selection = clamped(selectionAfter ?? Self.selection(suggested: applied.selection))
+        let isOpenTake = location == currentTake
+        let target: TakeStore
+        if isOpenTake, let store {
+            target = store
+        } else {
+            target = try document.takeStore(for: location)
+        }
+        let before = isOpenTake ? selection : .live
+        let applied = try target.apply(operation)
+        if isOpenTake {
+            rebuildItems()
+            selection = clamped(selectionAfter ?? Self.selection(suggested: applied.selection))
+        } else {
+            explorerRevision += 1
+        }
         guard let undoManager else { return }
         let inverse = applied.inverse
         undoManager.registerUndo(withTarget: self) { model in
             MainActor.assumeIsolated {
-                model.performFromUndoManager(inverse, actionName: name, selectionAfter: before, store: store)
+                model.performFromUndoManager(inverse, actionName: name, selectionAfter: before, location: location)
             }
         }
         undoManager.setActionName(name)
     }
 
+    /// Switches to the operation's take first (so the change is visible), then applies it.
     private func performFromUndoManager(_ operation: FrameOperation, actionName: String,
-                                        selectionAfter: FrameSelection, store: TakeStore) {
-        guard self.store === store else { return }
+                                        selectionAfter: FrameSelection, location: TakeLocation) {
+        guard document != nil else { return }
+        let verb = undoVerb
         do {
-            try perform(operation, actionName: actionName, selectionAfter: selectionAfter)
+            if location != currentTake {
+                try activate(location)
+                show("\(verb == "redo" ? "Redo" : "Undo") \(actionName) in \(title(of: location))", error: false)
+            }
+            try perform(operation, in: location, actionName: actionName, selectionAfter: selectionAfter)
         } catch {
             // e.g. the Trash was emptied: the frame can't come back. Say so; don't fail silently.
-            show("Couldn’t \(actionName): \(error.localizedDescription)", error: true)
+            show("Couldn’t \(verb) \(actionName): \(error.localizedDescription)", error: true)
             // The take may be partly changed; resync from disk.
-            try? store.reload()
+            try? store?.reload()
             rebuildItems()
             selection = clamped(selection)
         }

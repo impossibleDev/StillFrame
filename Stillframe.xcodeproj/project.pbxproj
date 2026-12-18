@@ -12,6 +12,7 @@
 		2333763375E2FE1470DAA115 /* PreviewEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B01234007A52853CF828F495 /* PreviewEncoder.swift */; };
 		409A298D0CE32AC3F45EE832 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4217F23A13BBB60F787E493 /* Views.swift */; };
 		487F40923D1A0FD1F6ABEBF1 /* StillframeCameraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BDA998BF4EB5A87A1460032 /* StillframeCameraApp.swift */; };
+		54765A436F7BDD06CA2E5D95 /* SceneExplorer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CB740871DA7F77CC993951 /* SceneExplorer.swift */; };
 		57B18E1A14855C3B797BDA41 /* WorkspaceWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66BBBCDFB73CB11A5C8D45F0 /* WorkspaceWindow.swift */; };
 		647B2BF32F3D2E3F6A2FA628 /* StillframeCore in Frameworks */ = {isa = PBXBuildFile; productRef = B46ED60D9A19718444054119 /* StillframeCore */; };
 		64AE0ABD2A23374D25732ECB /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E751C1E5E1893E2B54547E46 /* AppModel.swift */; };
@@ -56,6 +57,7 @@
 		D4217F23A13BBB60F787E493 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
 		E751C1E5E1893E2B54547E46 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		EE47BF1B6E0B7C06BEB7DA13 /* Outbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Outbox.swift; sourceTree = "<group>"; };
+		F4CB740871DA7F77CC993951 /* SceneExplorer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneExplorer.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -100,6 +102,7 @@
 				4E602276572724E69FBE4C69 /* FrameStrip.swift */,
 				464E9DBF5CBE308201E5D1F6 /* Info.plist */,
 				40E938EC2A8942147FC6D4F4 /* PlaybackBenchmark.swift */,
+				F4CB740871DA7F77CC993951 /* SceneExplorer.swift */,
 				9205A94DD1044122F1D0384C /* Stillframe.entitlements */,
 				7A337476F26556FD24DD8536 /* StillframeApp.swift */,
 				B26F05EF4EDB589998991262 /* StillframeCommands.swift */,
@@ -249,6 +252,7 @@
 				AEEF2D59712D5B1B1FF352E9 /* CanvasView.swift in Sources */,
 				F32EFC61B884F93824E78B0B /* FrameStrip.swift in Sources */,
 				F48B127A8444DB004D15C43C /* PlaybackBenchmark.swift in Sources */,
+				54765A436F7BDD06CA2E5D95 /* SceneExplorer.swift in Sources */,
 				D031267A9EA37948261B385F /* StillframeApp.swift in Sources */,
 				D890289F555264094B3F9FB1 /* StillframeCommands.swift in Sources */,
 				6D65C0C5ADE9F05D30798AB4 /* WorkspaceModel.swift in Sources */,

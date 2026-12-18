@@ -264,7 +264,7 @@ struct IndexExtras {
     ]
 
     /// Every key of `settings` this version writes (all its fields are non-optional).
-    private static let knownSettingsTree: [String: Any] = {
+    nonisolated(unsafe) private static let knownSettingsTree: [String: Any] = {  // immutable after init
         guard let data = try? JSONEncoder().encode(TakeSettings()),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         return object

@@ -9,10 +9,22 @@ struct StillframeCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
+            Button("New Scene") { model.newScene() }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!model.hasDocument)
+            Button("New Take") { model.newTake() }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(!model.hasDocument)
+            Divider()
             Button("Open Project…") { model.chooseProject() }
                 .keyboardShortcut("o", modifiers: .command)
-            Button("Reload Take from Disk") { model.reloadTake() }
-                .disabled(!model.hasProject)
+            Button("Reload from Disk") { model.reloadFromDisk() }
+                .disabled(!model.hasDocument)
+            Divider()
+            Button("Set Backup Mirror Folder…") { model.chooseMirrorFolder() }
+                .disabled(!model.hasDocument)
+            Button("Clear Backup Mirror") { model.clearMirrorFolder() }
+                .disabled(model.mirrorFolder == nil)
         }
 
         CommandMenu("Capture") {
@@ -100,6 +112,11 @@ struct StillframeCommands: Commands {
 ///   keys are delivered straight to it instead, so typing and caret movement keep working.
 /// - Esc stops playback here rather than through its (displayed) menu item, so the stop never
 ///   depends on the menu's enabled state being current, and Esc is left alone when not playing.
+///   While a Scene Explorer rename is being typed, Esc cancels the rename.
+/// - ⌫ acts on the focused area: while the Scene Explorer list has keyboard focus (and no rename is
+///   being typed) it moves the highlighted scene or take to the Trash (undoable, no confirmation);
+///   anywhere else it is the Frame menu's "Move Frame to Trash". Return stays Capture everywhere
+///   except in a text field.
 /// - "Zoom Timeline In" shows ⌘+, which on most layouts needs Shift; plain ⌘= is accepted too, as
 ///   in other Mac apps.
 @MainActor
@@ -110,6 +127,10 @@ enum KeyRouting {
     /// Esc: stops playback if it is running (returns false otherwise, so Esc keeps its usual
     /// meaning: close a popover, cancel a dialog).
     static var stopPlayback: (() -> Bool)?
+    /// Esc while a text field has focus: cancels a Scene Explorer rename (false if none is active).
+    static var cancelRename: (() -> Bool)?
+    /// ⌫ while the Scene Explorer has focus: trashes its highlighted item (false if nothing is highlighted).
+    static var deleteInExplorer: (() -> Bool)?
 
     /// True while an editable text view (e.g. a text field's field editor) has focus.
     static var isTextInputActive: Bool { editingTextView(in: NSApp.keyWindow) != nil }
@@ -130,14 +151,45 @@ enum KeyRouting {
             zoomIn()
             return true
         }
-        if modifiers.isEmpty, event.keyCode == 53, editingTextView(in: event.window) == nil,
-           stopPlayback?() == true {
+        if modifiers.isEmpty, event.keyCode == 53 {
+            if editingTextView(in: event.window) != nil {
+                if cancelRename?() == true { return true }
+            } else if stopPlayback?() == true {
+                return true
+            }
+        }
+        if modifiers.isEmpty, event.keyCode == 51, editingTextView(in: event.window) == nil,
+           isExplorerFocused(in: event.window), deleteInExplorer?() == true {
             return true
         }
         guard modifiers.intersection([.command, .control]).isEmpty,
               let textView = editingTextView(in: event.window) else { return false }
         textView.keyDown(with: event)
         return true
+    }
+
+    /// Gives the Scene Explorer list keyboard focus. A click on a SwiftUI row selects it without
+    /// making the list first responder (the canvas would keep focus), so the explorer calls this
+    /// when the user picks a row: ⌫ then acts on the sidebar, and ↑/↓ move through it.
+    static func focusExplorer(in window: NSWindow?) {
+        guard let window, let list = firstTableView(in: window.contentView), window.firstResponder !== list else { return }
+        window.makeFirstResponder(list)
+    }
+
+    private static func firstTableView(in view: NSView?) -> NSTableView? {
+        guard let view else { return nil }
+        if let table = view as? NSTableView { return table }
+        for subview in view.subviews {
+            if let table = firstTableView(in: subview) { return table }
+        }
+        return nil
+    }
+
+    /// The Scene Explorer is the window's only list (SwiftUI's List is an NSTableView subclass);
+    /// the strip is an NSCollectionView and the canvas a plain NSView.
+    private static func isExplorerFocused(in window: NSWindow?) -> Bool {
+        guard let window, !(window is NSPanel), window.attachedSheet == nil else { return false }
+        return window.firstResponder is NSTableView
     }
 
     /// Panels and sheets (open panel, alerts) keep standard behaviour, e.g. Return for the default button.

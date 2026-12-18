@@ -199,6 +199,12 @@ struct FrameStripView: NSViewRepresentable {
             layout.sectionInset = NSEdgeInsets(top: StripMetrics.verticalInset, left: StripMetrics.horizontalInset,
                                                bottom: StripMetrics.verticalInset, right: StripMetrics.horizontalInset)
             layout.itemSize = size
+            // Called from inside the scroll view's tiling pass, where the size change's own
+            // invalidation is lost: without this, an empty take's lone live tile (nothing else
+            // reloads the strip) stays at the 1×1 placeholder size.
+            Task { @MainActor [weak collectionView] in
+                collectionView?.collectionViewLayout?.invalidateLayout()
+            }
             pendingCenter = true
             return true
         }

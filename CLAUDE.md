@@ -1,6 +1,6 @@
 # Stillframe — working notes for agents
 
-Read docs/PHASE0_PLAN.md first: it holds the verified camera findings, architecture, storage format and milestones (M1–M7).
+Read docs/PHASE0_PLAN.md first: it holds the verified camera findings, architecture, storage format and milestones (M1–M7). Post-M7 features (the Sequence editor) and the constraints they put on current work are in docs/ROADMAP.md.
 
 ## Layout
 - `project.yml` → XcodeGen spec; run `xcodegen generate` after adding/removing files or targets. Commit the generated `Stillframe.xcodeproj`.
