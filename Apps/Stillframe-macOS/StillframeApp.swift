@@ -23,6 +23,11 @@ struct StillframeApp: App {
         let model = WorkspaceModel()
         _model = State(initialValue: model)
         KeyRouting.zoomIn = { model.zoomTimelineIn() }
+        KeyRouting.stopPlayback = {
+            guard model.isPlaying else { return false }
+            model.stopPlayback()
+            return true
+        }
     }
 }
 

@@ -48,12 +48,16 @@ enum TestImages {
         return context.makeImage()!
     }
 
-    static func write(_ image: CGImage, to url: URL, type: UTType, orientation: Int? = nil, quality: Double = 0.8) throws {
+    static func write(
+        _ image: CGImage, to url: URL, type: UTType, orientation: Int? = nil, quality: Double = 0.8,
+        embedThumbnail: Bool = false
+    ) throws {
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
             throw XCTSkip("No ImageIO encoder for \(type.identifier)")
         }
         var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
         if let orientation { properties[kCGImagePropertyOrientation] = orientation }
+        if embedThumbnail { properties[kCGImageDestinationEmbedThumbnail] = true }
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw XCTSkip("ImageIO could not encode \(type.identifier)")

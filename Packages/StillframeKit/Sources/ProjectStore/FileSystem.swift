@@ -200,6 +200,9 @@ struct StoredFrame: Codable, Sendable, Equatable {
 }
 
 /// take.json: a rebuildable index. The files on disk are the source of truth.
+///
+/// Schema 1 throughout: `settings` was added as an optional key (absent = defaults), so older
+/// readers ignore it and older files read fine.
 struct TakeIndex: Codable, Sendable, Equatable {
     static let currentSchemaVersion = 1
 
@@ -207,8 +210,131 @@ struct TakeIndex: Codable, Sendable, Equatable {
     /// Next value for FrameRecord.contentVersion (never reused within the take).
     var nextContentVersion: Int
     var frames: [String: StoredFrame]
+    /// nil when the file has no (readable) settings; writers always fill it in.
+    var settings: TakeSettings?
+
+    init(schemaVersion: Int = TakeIndex.currentSchemaVersion, nextContentVersion: Int,
+         frames: [String: StoredFrame], settings: TakeSettings? = nil) {
+        self.schemaVersion = schemaVersion
+        self.nextContentVersion = nextContentVersion
+        self.frames = frames
+        self.settings = settings
+    }
 
     static let empty = TakeIndex(nextContentVersion: 1, frames: [:])
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case schemaVersion, nextContentVersion, frames, settings
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        nextContentVersion = try c.decode(Int.self, forKey: .nextContentVersion)
+        frames = try c.decode([String: StoredFrame].self, forKey: .frames)
+        // A malformed settings object must not make the frame index unreadable.
+        settings = c.lenient(TakeSettings.self, .settings)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(nextContentVersion, forKey: .nextContentVersion)
+        try c.encode(frames, forKey: .frames)
+        try c.encodeIfPresent(settings, forKey: .settings)
+    }
+}
+
+/// The parts of a take.json this version does not understand (keys added by a newer app or by
+/// hand), kept so that rewriting the index never drops them. Known keys always win on merge.
+///
+/// Covered: unknown top-level keys, unknown keys anywhere under `settings`, and unknown keys of a
+/// frame entry (matched to the frame by `id`, so they follow it through renumbering). Frames that
+/// are removed lose their extras.
+struct IndexExtras {
+    /// Unknown top-level keys and unknown parts of `settings`, as a JSON object tree.
+    var tree: [String: Any] = [:]
+    /// Unknown keys of frame entries, by frame id (uuidString).
+    var frames: [String: [String: Any]] = [:]
+
+    var isEmpty: Bool { tree.isEmpty && frames.isEmpty }
+
+    static let knownFrameKeys: Set<String> = [
+        "id", "format", "capturedAt", "dimensions", "settings", "contentVersion", "fileSize", "modificationTime",
+    ]
+
+    /// Every key of `settings` this version writes (all its fields are non-optional).
+    private static let knownSettingsTree: [String: Any] = {
+        guard let data = try? JSONEncoder().encode(TakeSettings()),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return object
+    }()
+
+    /// Reads the extras of a take.json; empty if it is unreadable.
+    init(data: Data) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let known = Set(TakeIndex.CodingKeys.allCases.map(\.rawValue))
+        for (key, value) in root where !known.contains(key) {
+            tree[key] = value
+        }
+        if let settings = root["settings"] as? [String: Any] {
+            let unknown = Self.unknownParts(of: settings, known: Self.knownSettingsTree)
+            if !unknown.isEmpty { tree["settings"] = unknown }
+        }
+        if let entries = root["frames"] as? [String: Any] {
+            for case let entry as [String: Any] in entries.values {
+                guard let id = entry["id"] as? String else { continue }
+                let unknown = entry.filter { !Self.knownFrameKeys.contains($0.key) }
+                if !unknown.isEmpty { frames[id] = unknown }
+            }
+        }
+    }
+
+    init() {}
+
+    /// Keys of `object` missing from `known`, recursing into objects present in both.
+    private static func unknownParts(of object: [String: Any], known: [String: Any]) -> [String: Any] {
+        var result: [String: Any] = [:]
+        for (key, value) in object {
+            guard let knownValue = known[key] else {
+                result[key] = value
+                continue
+            }
+            if let child = value as? [String: Any], let knownChild = knownValue as? [String: Any] {
+                let unknown = unknownParts(of: child, known: knownChild)
+                if !unknown.isEmpty { result[key] = unknown }
+            }
+        }
+        return result
+    }
+
+    /// Adds `extra`'s keys to `object` where it has none; objects present in both are merged.
+    private static func add(_ extra: [String: Any], to object: inout [String: Any]) {
+        for (key, value) in extra {
+            if var existing = object[key] as? [String: Any], let extraChild = value as? [String: Any] {
+                add(extraChild, to: &existing)
+                object[key] = existing
+            } else if object[key] == nil {
+                object[key] = value
+            }
+        }
+    }
+
+    /// `encoded` (a TakeIndex as JSON) with the extras merged back in.
+    func merged(into encoded: Data) throws -> Data {
+        guard !isEmpty, var root = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else { return encoded }
+        Self.add(tree, to: &root)
+        if !frames.isEmpty, var entries = root["frames"] as? [String: Any] {
+            for (name, value) in entries {
+                guard var entry = value as? [String: Any], let id = entry["id"] as? String,
+                      let extra = frames[id] else { continue }
+                Self.add(extra, to: &entry)
+                entries[name] = entry
+            }
+            root["frames"] = entries
+        }
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    }
 }
 
 /// `.stillframe-journal.json`: the plan of a multi-file change, written before touching files.

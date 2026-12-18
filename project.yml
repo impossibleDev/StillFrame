@@ -32,6 +32,8 @@ targets:
         product: ProjectStore
       - package: StillframeKit
         product: FrameCache
+      - package: StillframeKit
+        product: Playback
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.impossible.stillframe.mac

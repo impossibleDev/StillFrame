@@ -30,6 +30,9 @@ struct WorkspaceWindow: View {
         .onAppear {
             model.undoManager = undoManager
             model.startSelected()
+            #if DEBUG
+            PlaybackBenchmark.startIfRequested(model: model)
+            #endif
         }
         .onChange(of: undoManager) { _, newValue in model.undoManager = newValue }
     }
@@ -42,10 +45,12 @@ enum Theme {
     static let hairline = Color.white.opacity(0.08)
     static let live = Color(nsColor: nsLive)
     static let reference = Color(nsColor: nsReference)
+    static let playing = Color(nsColor: nsPlaying)
     static let secondaryText = Color.white.opacity(0.55)
 
     static let nsLive = NSColor(srgbRed: 0.94, green: 0.27, blue: 0.27, alpha: 1)
     static let nsReference = NSColor(srgbRed: 0.35, green: 0.62, blue: 1.0, alpha: 1)
+    static let nsPlaying = NSColor(srgbRed: 0.30, green: 0.82, blue: 0.47, alpha: 1)
 }
 
 func frameNumberString(_ index: Int) -> String { String(format: "%04d", index + 1) }
@@ -57,18 +62,11 @@ private struct CameraCanvas: View {
 
     var body: some View {
         ZStack {
-            Theme.canvas
-            if let source = model.selectedSource {
-                // Kept hosted while a frame is shown so returning to live is instant.
-                PreviewLayerView(layer: source.previewLayer)
-                    .opacity(model.canvasMode == .live ? 1 : 0)
-                    .id(source.id)
-            }
-            switch model.canvasMode {
-            case .live:
-                if model.selectedSource?.connectionState.isConnected != true { DisconnectedPlaceholder() }
-            case .frame(let index), .playback(let index):
-                if let key = model.key(at: index) { FrameImageView(index: index, key: key) }
+            // The selected source's preview layer stays hosted while a frame is shown, so returning
+            // to live is instant.
+            CanvasRepresentable(model: model, previewLayer: model.selectedSource?.previewLayer, content: content)
+            if model.canvasMode == .live, model.selectedSource?.connectionState.isConnected != true {
+                DisconnectedPlaceholder()
             }
         }
         .overlay(alignment: .topLeading) { ModeBadge().padding(14) }
@@ -76,50 +74,15 @@ private struct CameraCanvas: View {
         .overlay(alignment: .bottom) { StatusToast().padding(.bottom, 16) }
         .clipped()
     }
-}
 
-/// The selected frame at display size; shows the thumbnail (or the previous frame) while the
-/// full image decodes, so stepping never flashes black.
-private struct FrameImageView: View {
-    @Environment(WorkspaceModel.self) private var model
-    let index: Int
-    let key: FrameImageKey
-    @State private var image: CGImage?
-
-    var body: some View {
-        ImageLayerView(image: image)
-            .task(id: key) {
-                let images = model.canvasImages
-                if let ready = images.cachedImage(key) {
-                    image = ready
-                } else {
-                    if let thumbnail = model.cache.cachedThumbnail(key) { image = thumbnail }
-                    let full = await images.image(key)
-                    guard !Task.isCancelled else { return }
-                    image = full ?? model.cache.cachedThumbnail(key)
-                }
-                model.prefetchAround(index)
-            }
-    }
-}
-
-/// Shows a CGImage aspect-fit in a layer (no SwiftUI image diffing on every step).
-private struct ImageLayerView: NSViewRepresentable {
-    let image: CGImage?
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        view.wantsLayer = true
-        view.layer?.contentsGravity = .resizeAspect
-        view.layerContentsRedrawPolicy = .never
-        return view
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        view.layer?.contents = image
-        CATransaction.commit()
+    private var content: CanvasContent {
+        let mode: CanvasContent.Mode = switch model.canvasMode {
+        case .live: .live
+        case .frame(let index): model.key(at: index).map(CanvasContent.Mode.frame) ?? .live
+        case .playback: .playback
+        }
+        return CanvasContent(mode: mode, onion: model.onionFrames, frameAspect: model.frameAspect,
+                             displayGeneration: model.displayGeneration)
     }
 }
 
@@ -129,13 +92,17 @@ private struct ModeBadge: View {
     var body: some View {
         HStack(spacing: 8) {
             Circle().fill(color).frame(width: 7, height: 7)
-            Text(label).font(.system(size: 11, weight: .semibold).monospacedDigit()).tracking(1.2)
-            if model.selection.frames.count > 1 {
+            switch model.canvasMode {
+            case .live: BadgeLabel(text: "LIVE")
+            case .frame(let index): BadgeLabel(text: "FRAME \(frameNumberString(index))")
+            case .playback: PlayingLabel()
+            }
+            if model.selection.frames.count > 1, model.canvasMode != .playback {
                 Text("\(model.selection.frames.count) selected")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Theme.secondaryText)
             }
-            if model.canvasMode != .live {
+            if case .frame = model.canvasMode {
                 Button("Back to Live") { model.showLive() }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
@@ -149,15 +116,37 @@ private struct ModeBadge: View {
         .foregroundStyle(.white)
     }
 
-    private var label: String {
+    private var color: Color {
         switch model.canvasMode {
-        case .live: "LIVE"
-        case .frame(let index): "FRAME \(frameNumberString(index))"
-        case .playback(let index): "PLAY \(frameNumberString(index))"
+        case .live: Theme.live
+        case .frame: Theme.reference
+        case .playback: Theme.playing
         }
     }
+}
 
-    private var color: Color { model.canvasMode == .live ? Theme.live : Theme.reference }
+private struct BadgeLabel: View {
+    let text: String
+
+    var body: some View {
+        Text(text).font(.system(size: 11, weight: .semibold).monospacedDigit()).tracking(1.2)
+    }
+}
+
+/// "PLAYING 0007 / 0120 · 12 fps". The only view that reads the playing index, so each new
+/// frame re-renders just this label.
+private struct PlayingLabel: View {
+    @Environment(WorkspaceModel.self) private var model
+
+    var body: some View {
+        let index = model.playback.currentIndex ?? model.playback.startIndex ?? 0
+        BadgeLabel(text: "PLAYING \(frameNumberString(index)) / \(String(format: "%04d", model.frameCount)) · "
+                   + "\(fpsString(model.settings.playback.fps)) fps")
+    }
+}
+
+func fpsString(_ fps: Double) -> String {
+    fps.rounded() == fps ? String(Int(fps)) : String(format: "%.2f", fps)
 }
 
 private struct DisconnectedPlaceholder: View {
@@ -291,6 +280,19 @@ private struct TransportBar: View {
 
     var body: some View {
         HStack(spacing: 14) {
+            leading.frame(maxWidth: .infinity, alignment: .leading)
+            PlaybackControls()
+                .fixedSize()
+                .disabled(!model.hasProject)
+            trailing.frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(Theme.chrome)
+    }
+
+    private var leading: some View {
+        HStack(spacing: 14) {
             Button { model.chooseProject() } label: {
                 Label(model.projectRoot?.lastPathComponent ?? "Open Project…", systemImage: "folder")
                     .lineLimit(1)
@@ -305,9 +307,11 @@ private struct TransportBar: View {
                     .lineLimit(1)
                 SelectionInfo()
             }
+        }
+    }
 
-            Spacer(minLength: 8)
-
+    private var trailing: some View {
+        HStack(spacing: 14) {
             HStack(spacing: 2) {
                 Button { model.zoomTimelineOut() } label: { Image(systemName: "minus.magnifyingglass") }
                     .disabled(!model.canZoomTimelineOut)
@@ -333,9 +337,219 @@ private struct TransportBar: View {
             .disabled(!model.canCapture)
             .help(model.hasProject ? "Capture a frame (↩)" : "Open a project first")
         }
-        .padding(.horizontal, 14)
-        .frame(height: 40)
-        .background(Theme.chrome)
+    }
+}
+
+// MARK: - Playback controls
+
+extension WorkspaceModel {
+    /// A binding to one of the take's settings (changes are saved shortly after).
+    func setting<Value>(_ keyPath: WritableKeyPath<TakeSettings, Value>) -> Binding<Value> {
+        Binding(get: { self.settings[keyPath: keyPath] },
+                set: { value in self.updateSettings { $0[keyPath: keyPath] = value } })
+    }
+}
+
+/// Play/pause, frame rate, loop, stop behaviour, onion skin.
+private struct PlaybackControls: View {
+    @Environment(WorkspaceModel.self) private var model
+    @State private var showsOnionPopover = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { model.togglePlayback() } label: {
+                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 13))
+                    .frame(width: 18, height: 18)
+                    .foregroundStyle(model.isPlaying ? Theme.playing : .white.opacity(0.9))
+            }
+            .buttonStyle(.borderless)
+            .disabled(!model.canPlay)
+            .help(model.isPlaying ? "Pause (Space)" : "Play from the selected frame (Space)")
+
+            FrameRateField()
+
+            Button { model.updateSettings { $0.playback.loop.toggle() } } label: {
+                Image(systemName: "repeat")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(model.settings.playback.loop ? Theme.playing : Theme.secondaryText)
+            }
+            .buttonStyle(.borderless)
+            .help(model.settings.playback.loop ? "Loop is on" : "Loop is off")
+
+            StopBehaviorMenu()
+
+            Divider().frame(height: 16).overlay(Theme.hairline)
+
+            HStack(spacing: 3) {
+                Button { model.toggleOnionSkin() } label: {
+                    Image(systemName: "square.stack.3d.down.right")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.settings.onionSkin.enabled ? Theme.reference : Theme.secondaryText)
+                }
+                .buttonStyle(.borderless)
+                .help(model.settings.onionSkin.enabled ? "Onion skin is on (O)" : "Onion skin is off (O)")
+                Button { showsOnionPopover.toggle() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Theme.secondaryText)
+                        .frame(width: 10, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("Onion skin options")
+                .popover(isPresented: $showsOnionPopover, arrowEdge: .bottom) {
+                    OnionSkinPopover().environment(model)
+                }
+            }
+        }
+    }
+}
+
+private struct FrameRateField: View {
+    @Environment(WorkspaceModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 3) {
+            TextField("fps", value: model.setting(\.playback.fps), format: .number.precision(.fractionLength(0...2)))
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .frame(width: 26)
+                .onSubmit { NSApp.keyWindow?.makeFirstResponder(nil) }
+            Text("fps")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.secondaryText)
+            Stepper("Frame rate", value: model.setting(\.playback.fps), in: PlaybackSettings.fpsRange, step: 1)
+                .labelsHidden()
+                .controlSize(.mini)
+        }
+        .padding(.leading, 6).padding(.trailing, 2).padding(.vertical, 2)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+        .help("Playback frame rate (1–60 fps)")
+    }
+}
+
+private struct StopBehaviorMenu: View {
+    @Environment(WorkspaceModel.self) private var model
+
+    var body: some View {
+        let playback = model.settings.playback
+        Menu {
+            Picker("When Playback Stops", selection: model.setting(\.playback.stopBehavior)) {
+                Text("Return to Start Frame").tag(PlaybackSettings.StopBehavior.returnToStart)
+                Text("Stay on Current Frame").tag(PlaybackSettings.StopBehavior.stayOnCurrent)
+            }
+            .pickerStyle(.inline)
+            Picker("Playing from Live", selection: model.setting(\.playback.liveStart)) {
+                Text("Play Last \(playback.liveStartFrameCount) Frames").tag(PlaybackSettings.LiveStart.lastFrames)
+                Text("Play from First Frame").tag(PlaybackSettings.LiveStart.fromFirstFrame)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: playback.stopBehavior == .returnToStart ? "arrow.uturn.backward" : "arrow.right.to.line")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.secondaryText)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(playback.stopBehavior == .returnToStart
+              ? "When playback stops: return to the start frame" : "When playback stops: stay on the current frame")
+    }
+}
+
+private struct OnionSkinPopover: View {
+    @Environment(WorkspaceModel.self) private var model
+
+    var body: some View {
+        let onion = model.settings.onionSkin
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle(isOn: model.setting(\.onionSkin.enabled)) {
+                Text("Onion Skin").font(.system(size: 12, weight: .semibold))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    label("Frames before")
+                    countStepper(\.onionSkin.framesBefore, value: onion.framesBefore)
+                }
+                GridRow {
+                    label("Frames after")
+                    countStepper(\.onionSkin.framesAfter, value: onion.framesAfter)
+                }
+                GridRow {
+                    label("Opacity")
+                    percentSlider(\.onionSkin.opacity, value: onion.opacity)
+                }
+                GridRow {
+                    label("Falloff")
+                    percentSlider(\.onionSkin.falloff, value: onion.falloff)
+                }
+            }
+            .disabled(!onion.enabled)
+
+            OpacityRamp(onion: onion)
+                .opacity(onion.enabled ? 1 : 0.4)
+
+            Text("Frames after are shown over a selected frame only. Hidden during playback.")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 260)
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(.secondary).gridColumnAlignment(.leading)
+    }
+
+    private func countStepper(_ keyPath: WritableKeyPath<TakeSettings, Int>, value: Int) -> some View {
+        HStack(spacing: 6) {
+            Text("\(value)").font(.system(size: 11, weight: .medium).monospacedDigit()).frame(width: 18, alignment: .trailing)
+            Stepper("", value: model.setting(keyPath), in: OnionSkinSettings.frameCountRange)
+                .labelsHidden()
+                .controlSize(.small)
+        }
+    }
+
+    private func percentSlider(_ keyPath: WritableKeyPath<TakeSettings, Double>, value: Double) -> some View {
+        HStack(spacing: 6) {
+            Slider(value: model.setting(keyPath), in: 0...1)
+                .controlSize(.small)
+                .frame(width: 120)
+            Text("\(Int((value * 100).rounded()))%")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+}
+
+/// The opacity of each onion frame, nearest in the middle: before on the left, after on the right.
+private struct OpacityRamp: View {
+    let onion: OnionSkinSettings
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 3) {
+            ForEach(Array(stride(from: onion.framesBefore, through: 1, by: -1)), id: \.self) { k in
+                bar(onion.opacity(atDistance: k), color: Theme.reference)
+            }
+            RoundedRectangle(cornerRadius: 1.5).fill(.white.opacity(0.9)).frame(width: 8, height: 22)
+            ForEach(Array(stride(from: 1, through: max(onion.framesAfter, 0), by: 1)), id: \.self) { k in
+                bar(onion.opacity(atDistance: k), color: Theme.playing)
+            }
+        }
+        .frame(height: 22, alignment: .bottom)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func bar(_ opacity: Double, color: Color) -> some View {
+        RoundedRectangle(cornerRadius: 1.5)
+            .fill(color.opacity(max(opacity, 0.04)))
+            .frame(width: 8, height: max(2, 22 * opacity))
     }
 }
 
@@ -447,47 +661,3 @@ struct ConnectionChip: View {
         }
     }
 }
-
-// MARK: - Preview layer host
-
-/// Hosts a camera source's preview layer, keeping it sized to the view.
-struct PreviewLayerView: NSViewRepresentable {
-    let layer: CALayer
-
-    func makeNSView(context: Context) -> HostView {
-        let view = HostView()
-        view.host(layer)
-        return view
-    }
-
-    func updateNSView(_ view: HostView, context: Context) { view.host(layer) }
-
-    final class HostView: NSView {
-        private var hosted: CALayer?
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            layer?.backgroundColor = .clear
-        }
-
-        required init?(coder: NSCoder) { fatalError() }
-
-        func host(_ sublayer: CALayer) {
-            guard hosted !== sublayer else { return }
-            hosted?.removeFromSuperlayer()
-            hosted = sublayer
-            layer?.addSublayer(sublayer)
-            needsLayout = true
-        }
-
-        override func layout() {
-            super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            hosted?.frame = bounds
-            CATransaction.commit()
-        }
-    }
-}
-

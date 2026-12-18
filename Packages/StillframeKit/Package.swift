@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "CameraKit", targets: ["CameraKit"]),
         .library(name: "ProjectStore", targets: ["ProjectStore"]),
         .library(name: "FrameCache", targets: ["FrameCache"]),
+        .library(name: "Playback", targets: ["Playback"]),
     ],
     targets: [
         .target(name: "StillframeCore"),
@@ -24,11 +25,14 @@ let package = Package(
         .target(name: "ProjectStore", dependencies: ["StillframeCore", "LinkProtocol"]),
         // Thumbnail and display-image decoding and caching (ImageIO).
         .target(name: "FrameCache"),
+        // Frame-accurate playback clock, display-link driver and look-ahead decoding.
+        .target(name: "Playback", dependencies: ["FrameCache"]),
 
         .testTarget(name: "LinkProtocolTests", dependencies: ["LinkProtocol"]),
         .testTarget(name: "LinkTransportTests", dependencies: ["LinkTransport"]),
         .testTarget(name: "CameraKitTests", dependencies: ["CameraKit"]),
         .testTarget(name: "ProjectStoreTests", dependencies: ["ProjectStore"]),
         .testTarget(name: "FrameCacheTests", dependencies: ["FrameCache"]),
+        .testTarget(name: "PlaybackTests", dependencies: ["Playback"]),
     ]
 )

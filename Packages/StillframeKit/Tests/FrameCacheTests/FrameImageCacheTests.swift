@@ -177,33 +177,32 @@ final class FrameImageCacheTests: XCTestCase {
 
     // MARK: Versions & invalidation
 
-    func testNewerVersionEvictsOlderVersions() async throws {
+    func testExactKeysCacheEveryVersionIndependently() async throws {
         let url = try png("v")
         let cache = makeCache()
         let v1 = FrameImageKey(url: url, version: 1)
         let v2 = FrameImageKey(url: url, version: 2)
         let oldResult = await cache.thumbnail(v1)
         let old = try XCTUnwrap(oldResult)
-        _ = await cache.displayImage(v1)
-        XCTAssertNotNil(cache.cachedThumbnail(v1))
 
-        // Retake: same URL, new content.
+        // Retake: same URL, new content, new version. The old key is not evicted by the new one; it
+        // is simply never asked for again and ages out of the LRU.
         try TestImages.write(TestImages.splitImage(width: 400, height: 300, left: TestImages.blue, right: TestImages.red),
                              to: url, type: .png)
         let newResult = await cache.thumbnail(v2)
         let new = try XCTUnwrap(newResult)
         XCTAssertFalse(old === new)
-        XCTAssertNil(cache.cachedThumbnail(v1))
-        XCTAssertNil(cache.cachedDisplayImage(v1))
+        XCTAssertTrue(cache.cachedThumbnail(v1) === old)
         XCTAssertTrue(cache.cachedThumbnail(v2) === new)
-        XCTAssertEqual(cache.thumbnailCount, 1)
-        XCTAssertEqual(cache.displayImageCount, 0)
         XCTAssertTrue(TestImages.isBluish(TestImages.pixel(of: new, x: 10, y: 10)))
 
-        // A late request for the old version is served but never cached over the new one.
-        _ = await cache.thumbnail(v1)
-        XCTAssertNil(cache.cachedThumbnail(v1))
-        XCTAssertTrue(cache.cachedThumbnail(v2) === new)
+        // A lower version for a URL is cached like any other key (no ordering between versions).
+        let v0 = FrameImageKey(url: url, version: 0)
+        _ = await cache.thumbnail(v0)
+        XCTAssertNotNil(cache.cachedThumbnail(v0))
+        let decodes = cache.decodesPerformed
+        _ = await cache.thumbnail(v0)
+        XCTAssertEqual(cache.decodesPerformed, decodes)
     }
 
     func testInvalidateDropsAllVersionsAndInflightResults() async throws {

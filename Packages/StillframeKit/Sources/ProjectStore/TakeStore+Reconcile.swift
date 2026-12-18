@@ -11,12 +11,20 @@ extension TakeStore {
     /// contiguous canonical names (journaled) → save take.json if anything changed.
     func loadFromDisk() throws {
         var report = ReconciliationReport()
+        preloadIndexExtras()
         report.recoveredJournal = try recoverJournalIfNeeded()
         report.recoveredFiles = try adoptOrphans()
 
         let loaded = loadIndex()
         report.indexWasUnreadable = loaded.unreadable
         let index = loaded.index
+        if loaded.unreadable {
+            indexExtras = IndexExtras()
+            install(settings: TakeSettings())
+        } else if loaded.existed {
+            indexExtras = loaded.extras
+            install(settings: index.settings ?? TakeSettings())
+        }
         let maxStored = index.frames.values.map(\.contentVersion).max() ?? 0
         nextContentVersion = max(index.nextContentVersion, maxStored + 1, 1)
 
@@ -67,16 +75,17 @@ extension TakeStore {
         install(report: report)
     }
 
-    func loadIndex() -> (index: TakeIndex, existed: Bool, unreadable: Bool) {
-        guard FS.exists(indexURL) else { return (.empty, false, false) }
+    func loadIndex() -> (index: TakeIndex, existed: Bool, unreadable: Bool, extras: IndexExtras) {
+        guard FS.exists(indexURL) else { return (.empty, false, false, IndexExtras()) }
         do {
             let data = try Data(contentsOf: indexURL)
-            return (try StoreCoding.decoder().decode(TakeIndex.self, from: data), true, false)
+            let index = try StoreCoding.decoder().decode(TakeIndex.self, from: data)
+            return (index, true, false, IndexExtras(data: data))
         } catch {
             // Keep the unreadable file for inspection (hidden, ignored) and rebuild from disk.
             let aside = directory.appendingPathComponent(".take.unreadable-\(Date().formatted(StoreCoding.isoBasic)).json")
             try? FS.renameReplacing(indexURL, aside)
-            return (.empty, true, true)
+            return (.empty, true, true, IndexExtras())
         }
     }
 

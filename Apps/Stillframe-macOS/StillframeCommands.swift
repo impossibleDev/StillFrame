@@ -1,4 +1,5 @@
 import AppKit
+import ProjectStore
 import SwiftUI
 
 /// Menu bar commands. Standard menus and shortcuts (⌘W, ⌘Q, ⌘Z, ⇧⌘Z, ⌘C/⌘V, ⌘,) are left as
@@ -49,10 +50,37 @@ struct StillframeCommands: Commands {
                 .keyboardShortcut(.end, modifiers: [])
         }
 
+        CommandMenu("Playback") {
+            Button(model.isPlaying ? "Pause" : "Play") { model.togglePlayback() }
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(!model.canPlay && !model.isPlaying)
+            // Enabled only while playing, so Esc keeps its usual meaning (close a popover, cancel) otherwise.
+            Button("Stop") { model.stopPlayback() }
+                .keyboardShortcut(.escape, modifiers: [])
+                .disabled(!model.isPlaying)
+            Divider()
+            Toggle("Loop Playback", isOn: model.setting(\.playback.loop))
+                .disabled(!model.hasProject)
+            Picker("When Playback Stops", selection: model.setting(\.playback.stopBehavior)) {
+                Text("Return to Start Frame").tag(PlaybackSettings.StopBehavior.returnToStart)
+                Text("Stay on Current Frame").tag(PlaybackSettings.StopBehavior.stayOnCurrent)
+            }
+            .disabled(!model.hasProject)
+            Picker("Playing from Live", selection: model.setting(\.playback.liveStart)) {
+                Text("Play Last \(model.settings.playback.liveStartFrameCount) Frames")
+                    .tag(PlaybackSettings.LiveStart.lastFrames)
+                Text("Play from First Frame").tag(PlaybackSettings.LiveStart.fromFirstFrame)
+            }
+            .disabled(!model.hasProject)
+        }
+
         CommandGroup(before: .toolbar) {
             Button("Back to Live") { model.showLive() }
                 .keyboardShortcut("l", modifiers: [])
                 .disabled(model.canvasMode == .live)
+            Toggle("Onion Skin", isOn: model.setting(\.onionSkin.enabled))
+                .keyboardShortcut("o", modifiers: [])
+                .disabled(!model.hasProject)
             Divider()
             Button("Zoom Timeline In") { model.zoomTimelineIn() }
                 .keyboardShortcut("+", modifiers: .command)
@@ -67,9 +95,11 @@ struct StillframeCommands: Commands {
 
 /// App-wide key routing ahead of the menu bar:
 ///
-/// - Bare-key shortcuts (←, →, ⌫, ↩, L, Home, End) live in menus, and AppKit offers key
+/// - Bare-key shortcuts (←, →, ⌫, ↩, Space, Esc, L, O, Home, End) live in menus, and AppKit offers key
 ///   equivalents to the menu before the first responder. While a text view is being edited, such
 ///   keys are delivered straight to it instead, so typing and caret movement keep working.
+/// - Esc stops playback here rather than through its (displayed) menu item, so the stop never
+///   depends on the menu's enabled state being current, and Esc is left alone when not playing.
 /// - "Zoom Timeline In" shows ⌘+, which on most layouts needs Shift; plain ⌘= is accepted too, as
 ///   in other Mac apps.
 @MainActor
@@ -77,6 +107,9 @@ enum KeyRouting {
     private static var monitor: Any?
     /// What ⌘= does (the workspace's Zoom Timeline In).
     static var zoomIn: (() -> Void)?
+    /// Esc: stops playback if it is running (returns false otherwise, so Esc keeps its usual
+    /// meaning: close a popover, cancel a dialog).
+    static var stopPlayback: (() -> Bool)?
 
     /// True while an editable text view (e.g. a text field's field editor) has focus.
     static var isTextInputActive: Bool { editingTextView(in: NSApp.keyWindow) != nil }
@@ -84,20 +117,27 @@ enum KeyRouting {
     static func install() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let consumed = MainActor.assumeIsolated { () -> Bool in
-                let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-                if modifiers == .command, event.charactersIgnoringModifiers == "=",
-                   !(event.window is NSPanel), editingTextView(in: event.window) == nil, let zoomIn {
-                    zoomIn()
-                    return true
-                }
-                guard modifiers.intersection([.command, .control]).isEmpty,
-                      let textView = editingTextView(in: event.window) else { return false }
-                textView.keyDown(with: event)
-                return true
-            }
+            let consumed = MainActor.assumeIsolated { consume(event) }
             return consumed ? nil : event
         }
+    }
+
+    /// True if the key was handled here (it then never reaches the menu bar).
+    static func consume(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if modifiers == .command, event.charactersIgnoringModifiers == "=",
+           !(event.window is NSPanel), editingTextView(in: event.window) == nil, let zoomIn {
+            zoomIn()
+            return true
+        }
+        if modifiers.isEmpty, event.keyCode == 53, editingTextView(in: event.window) == nil,
+           stopPlayback?() == true {
+            return true
+        }
+        guard modifiers.intersection([.command, .control]).isEmpty,
+              let textView = editingTextView(in: event.window) else { return false }
+        textView.keyDown(with: event)
+        return true
     }
 
     /// Panels and sheets (open panel, alerts) keep standard behaviour, e.g. Return for the default button.

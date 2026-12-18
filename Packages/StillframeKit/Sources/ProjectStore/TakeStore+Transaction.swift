@@ -86,7 +86,7 @@ extension TakeStore {
             stored[target] = StoredFrame(record: record, fingerprint: entry.fingerprint)
         }
 
-        let target = TakeIndex(nextContentVersion: nextContentVersion, frames: stored)
+        let target = TakeIndex(nextContentVersion: nextContentVersion, frames: stored, settings: settings)
         var trashed: [String: URL] = [:]
 
         guard !moves.isEmpty else {
@@ -151,7 +151,34 @@ extension TakeStore {
     }
 
     func saveIndex(_ index: TakeIndex) throws {
-        try FS.writeAtomically(StoreCoding.encoder().encode(index), to: indexURL)
+        var index = index
+        if index.settings == nil { index.settings = settings }
+        var data = try StoreCoding.encoder().encode(index)
+        if !indexExtras.isEmpty { data = try indexExtras.merged(into: data) }
+        try FS.writeAtomically(data, to: indexURL)
+    }
+
+    /// Settings and unknown keys of the take.json on disk, read before recovery rewrites it
+    /// (a journal written by an older version carries no settings).
+    func preloadIndexExtras() {
+        guard let data = try? Data(contentsOf: indexURL) else {
+            indexExtras = IndexExtras()
+            return
+        }
+        indexExtras = IndexExtras(data: data)
+        if let stored = (try? StoreCoding.decoder().decode(SettingsOnly.self, from: data))?.settings {
+            install(settings: stored)
+        }
+    }
+
+    private struct SettingsOnly: Decodable {
+        var settings: TakeSettings?
+
+        private enum CodingKeys: String, CodingKey { case settings }
+
+        init(from decoder: any Decoder) throws {
+            settings = try decoder.container(keyedBy: CodingKeys.self).lenient(TakeSettings.self, .settings)
+        }
     }
 
     // MARK: - Recovery

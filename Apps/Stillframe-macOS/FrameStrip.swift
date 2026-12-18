@@ -42,7 +42,8 @@ struct FrameStrip: View {
             live: liveState,
             cache: model.cache,
             onClick: { [model] index, modifiers in model.click(stripIndex: index, modifiers: modifiers) },
-            onMagnify: { [model] magnification in model.magnifyTimeline(by: magnification) }
+            onMagnify: { [model] magnification in model.magnifyTimeline(by: magnification) },
+            registerPlayhead: { [model] follower in model.stripPlayhead = follower }
         )
         .frame(height: StripMetrics.stripHeight(thumbnailHeight: model.stripThumbnailHeight))
         .background(Theme.strip)
@@ -76,6 +77,8 @@ struct FrameStripView: NSViewRepresentable {
     let cache: FrameImageCache
     let onClick: (Int, NSEvent.ModifierFlags) -> Void
     let onMagnify: (Double) -> Void
+    /// Hands the coordinator to the model, which drives the playhead during playback.
+    let registerPlayhead: (any PlayheadFollowing) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(cache: cache) }
 
@@ -111,6 +114,7 @@ struct FrameStripView: NSViewRepresentable {
         context.coordinator.attach(collectionView)
         scrollView.onLayout = { [weak coordinator = context.coordinator] in coordinator?.scrollViewDidLayout() }
         context.coordinator.update(from: self)
+        registerPlayhead(context.coordinator)
         return scrollView
     }
 
@@ -119,7 +123,7 @@ struct FrameStripView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSCollectionViewDataSource {
+    final class Coordinator: NSObject, NSCollectionViewDataSource, PlayheadFollowing {
         let cache: FrameImageCache
         private weak var collectionView: StripCollectionView?
         private var items: [FrameItem] = []
@@ -129,6 +133,8 @@ struct FrameStripView: NSViewRepresentable {
         private var onMagnify: ((Double) -> Void)?
         /// A centring scroll waiting for the strip to have a real width (first layout, zoom).
         private var pendingCenter = true
+        /// The playing frame, highlighted apart from the selection (nil when not playing).
+        private var playhead: Int?
 
         init(cache: FrameImageCache) { self.cache = cache }
 
@@ -204,6 +210,42 @@ struct FrameStripView: NSViewRepresentable {
 
         private var focusIndex: Int { selection.focus ?? items.count }
 
+        // MARK: Playhead
+
+        /// Called once per displayed playback frame: restyles at most two visible tiles and scrolls
+        /// only when the playing frame leaves the visible part of the strip (a page at a time).
+        func setPlayhead(_ index: Int?) {
+            guard index != playhead else { return }
+            let previous = playhead
+            playhead = index
+            guard let collectionView else { return }
+            for changed in [previous, index].compactMap({ $0 }) {
+                if let item = collectionView.item(at: IndexPath(item: changed, section: 0)) {
+                    configure(item, at: changed)
+                }
+            }
+            if let index {
+                follow(index)
+            } else {
+                scrollToFocus(centered: false)
+            }
+        }
+
+        private func follow(_ index: Int) {
+            guard let collectionView, let layout = collectionView.collectionViewLayout,
+                  let clipView = collectionView.enclosingScrollView?.contentView, clipView.bounds.width > 1,
+                  let frame = layout.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
+            else { return }
+            let visible = clipView.documentVisibleRect
+            guard frame.minX < visible.minX || frame.maxX > visible.maxX else { return }
+            // The playing frame goes near the left edge, one frame before it still visible.
+            var originX = frame.minX - (frame.width + StripMetrics.spacing) - StripMetrics.horizontalInset
+            let contentWidth = max(collectionView.frame.width, layout.collectionViewContentSize.width)
+            originX = min(max(0, originX), max(0, contentWidth - visible.width))
+            clipView.scroll(to: NSPoint(x: originX, y: visible.minY))
+            collectionView.enclosingScrollView?.reflectScrolledClipView(clipView)
+        }
+
         private func refreshVisibleItems() {
             guard let collectionView else { return }
             for indexPath in collectionView.indexPathsForVisibleItems() {
@@ -241,7 +283,8 @@ struct FrameStripView: NSViewRepresentable {
 
         private func configure(_ item: NSCollectionViewItem, at index: Int) {
             if let item = item as? FrameTileItem, items.indices.contains(index) {
-                let state: TileSelectionState = selection.focus == index ? .focused
+                let state: TileSelectionState = playhead == index ? .playing
+                    : selection.focus == index ? .focused
                     : selection.frames.contains(index) ? .selected : .none
                 item.configure(items[index], number: index + 1, state: state, cache: cache)
             } else if let item = item as? LiveTileItem {
@@ -335,7 +378,7 @@ final class StripCollectionView: NSCollectionView {
 
 // MARK: - Tiles
 
-enum TileSelectionState { case none, selected, focused }
+enum TileSelectionState { case none, selected, focused, playing }
 
 @MainActor
 private enum TileStyle {
@@ -438,6 +481,10 @@ final class FrameTileItem: NSCollectionViewItem {
         case .focused:
             tile.setRing(Theme.nsReference)
             tile.numberField.textColor = .white
+            tile.numberField.font = TileStyle.focusedNumberFont
+        case .playing:
+            tile.setRing(Theme.nsPlaying)
+            tile.numberField.textColor = Theme.nsPlaying
             tile.numberField.font = TileStyle.focusedNumberFont
         case .selected:
             tile.setRing(Theme.nsReference.withAlphaComponent(0.5))

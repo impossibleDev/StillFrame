@@ -10,14 +10,38 @@ import Observation
 ///   Waiting work is ordered: on-demand display images, then on-demand thumbnails, then prefetches.
 /// - Concurrent requests for the same key share one decode. If every requester of a not-yet-started
 ///   load is cancelled (and no prefetch holds it), the load is cancelled too.
-/// - Display images are fully decoded into a 32-bit BGRA bitmap before they are cached, so drawing them
-///   on the main thread never triggers a decode.
-/// - A key with a newer `version` for the same URL evicts older versions; `invalidate(url:)` drops all.
+/// - Display images are fully decoded into a 32-bit BGRA bitmap (in `targetColorSpace` when set)
+///   before they are cached, so drawing them on the main thread never triggers a decode or a
+///   colour conversion.
+/// - Keys are exact: `(url, version)` names one set of pixels (versions are never reused within a
+///   take), so any key may be cached and keys nobody asks for any more age out through the LRU.
+///   `invalidate(url:)` drops every key for a URL; a decode in flight at that moment never inserts
+///   its result (guarded by a per-URL generation counter).
 @MainActor @Observable
 public final class FrameImageCache {
     public let thumbnailMaxPixel: Int
-    public let displayMaxPixel: Int
     public let memoryLimitBytes: Int
+
+    /// Longest side of display images. Changing it drops all display images (and detaches display
+    /// decodes in flight). The app sets it from the canvas backing size, capped at 2560.
+    @ObservationIgnored public var displayMaxPixel: Int {
+        didSet {
+            displayMaxPixel = max(1, displayMaxPixel)
+            guard displayMaxPixel != oldValue else { return }
+            resetDisplayImages()
+        }
+    }
+
+    /// Colour space display images and thumbnails are rendered into (normally the screen's), so Core
+    /// Animation does no colour matching on the main thread. nil = keep each file's own colour space.
+    /// Changing it clears both caches (and detaches decodes in flight).
+    @ObservationIgnored public var targetColorSpace: CGColorSpace? {
+        didSet {
+            guard !Self.sameColorSpace(oldValue, targetColorSpace) else { return }
+            resetDisplayImages()
+            resetThumbnails()
+        }
+    }
 
     // MARK: State (not observed: views ask for images explicitly)
 
@@ -28,9 +52,17 @@ public final class FrameImageCache {
         var key: FrameImageKey
     }
 
+    /// What a load's result must still match to be cached: the URL's invalidation count and the
+    /// cache-wide epoch of its kind (bumped when its rendering parameters change or on removeAll).
+    private struct Generation: Equatable {
+        var url: UInt64
+        var epoch: UInt64
+    }
+
     @MainActor private final class Load {
         let id: UInt64
         let loadKey: LoadKey
+        let generation: Generation
         var priority: DecodePriority
         var inner: Task<DecodeOutcome, Never>?
         var task: Task<CGImage?, Never>?
@@ -38,9 +70,10 @@ public final class FrameImageCache {
         var prefetchHeld = false
         var finished = false
 
-        init(id: UInt64, loadKey: LoadKey, priority: DecodePriority) {
+        init(id: UInt64, loadKey: LoadKey, generation: Generation, priority: DecodePriority) {
             self.id = id
             self.loadKey = loadKey
+            self.generation = generation
             self.priority = priority
         }
     }
@@ -49,13 +82,18 @@ public final class FrameImageCache {
     @ObservationIgnored private let displayImages: LRUCache<FrameImageKey, CGImage>
     @ObservationIgnored private var inflight: [LoadKey: Load] = [:]
     @ObservationIgnored private var prefetching: [FrameImageKey: Load] = [:]
-    /// Highest version seen per URL; requests for older versions are served but never cached.
-    @ObservationIgnored private var latestVersion: [URL: Int] = [:]
-    /// Versions that may be present in either cache, per URL (superset; used to purge by URL).
+    /// Versions present in either cache, per URL (kept exact on insert, eviction and removal).
     @ObservationIgnored private var cachedVersions: [URL: Set<Int>] = [:]
+    /// Bumped by `invalidate(url:)`; loads started before must not insert their result.
+    @ObservationIgnored private var urlGenerations: [URL: UInt64] = [:]
+    @ObservationIgnored private var thumbnailEpoch: UInt64 = 0
+    @ObservationIgnored private var displayEpoch: UInt64 = 0
     @ObservationIgnored private var nextLoadID: UInt64 = 0
     @ObservationIgnored private var memoryPressureMonitor: MemoryPressureMonitor?
     @ObservationIgnored private let gate: DecodeGate
+
+    /// Runs on the decode thread right before each decode (tests use it to hold a decode in flight).
+    @ObservationIgnored var decodeHookForTesting: (@Sendable (URL) -> Void)?
 
     // Counters for diagnostics and tests.
     @ObservationIgnored private(set) var loadsStarted = 0
@@ -87,6 +125,7 @@ public final class FrameImageCache {
         self.thumbnailMaxPixel = max(1, thumbnailMaxPixel)
         self.displayMaxPixel = max(1, displayMaxPixel)
         self.memoryLimitBytes = max(0, memoryLimitBytes)
+        self.targetColorSpace = nil
         self.thumbnails = LRUCache(countLimit: thumbnailCountLimit, costLimit: thumbnailMemoryLimitBytes)
         self.displayImages = LRUCache(costLimit: self.memoryLimitBytes)
         self.gate = DecodeGate(limit: maxConcurrentDecodes)
@@ -96,24 +135,20 @@ public final class FrameImageCache {
     // MARK: Public API
 
     public func cachedThumbnail(_ key: FrameImageKey) -> CGImage? {
-        guard isCurrent(key) else { return nil }
-        return thumbnails.value(for: key)
+        thumbnails.value(for: key)
     }
 
     public func thumbnail(_ key: FrameImageKey) async -> CGImage? {
-        noteVersion(key)
         if let image = thumbnails.value(for: key) { return image }
         let load = existingOrNewLoad(LoadKey(kind: .thumbnail, key: key), priority: .thumbnail)
         return await awaitDemand(load)
     }
 
     public func cachedDisplayImage(_ key: FrameImageKey) -> CGImage? {
-        guard isCurrent(key) else { return nil }
-        return displayImages.value(for: key)
+        displayImages.value(for: key)
     }
 
     public func displayImage(_ key: FrameImageKey) async -> CGImage? {
-        noteVersion(key)
         if let image = displayImages.value(for: key) { return image }
         let load = existingOrNewLoad(LoadKey(kind: .display, key: key), priority: .display)
         return await awaitDemand(load)
@@ -132,8 +167,6 @@ public final class FrameImageCache {
 
         var seen = Set<FrameImageKey>()
         for key in keys where seen.insert(key).inserted {
-            noteVersion(key)
-            guard isCurrent(key) else { continue }
             if displayImages.value(for: key) != nil { continue }
             if prefetching[key] != nil { continue }
             let load = existingOrNewLoad(LoadKey(kind: .display, key: key), priority: .prefetch)
@@ -142,8 +175,32 @@ public final class FrameImageCache {
         }
     }
 
-    /// Drops every cached version of `url` and detaches in-flight loads for it (their results are not cached).
+    /// Re-files cached images of renamed-but-unchanged frames (renumbering after an insert or delete)
+    /// under their new URLs, so they need no decode. Optional: without it the new keys simply decode
+    /// once and the old keys age out. Do not `invalidate` the destination URLs afterwards.
+    public func applyMoves(_ moves: [FrameImageMove]) {
+        guard !moves.isEmpty else { return }
+        let pairs = moves.map { (from: $0.from, to: $0.destination) }
+        let movedThumbnails = Set(thumbnails.rekey(pairs))
+        let movedDisplay = Set(displayImages.rekey(pairs))
+        for move in moves {
+            let source = move.from
+            if var versions = cachedVersions[source.url] {
+                versions.remove(source.version)
+                cachedVersions[source.url] = versions.isEmpty ? nil : versions
+            }
+        }
+        for key in movedThumbnails.union(movedDisplay) {
+            cachedVersions[key.url, default: []].insert(key.version)
+        }
+        // A source key that is also a destination (chains) was re-added above; drop keys now absent.
+        for move in moves { forgetIfAbsent(move.from) }
+    }
+
+    /// Drops every cached key of `url` and detaches in-flight loads for it: their results are returned
+    /// to whoever awaits them but are never cached.
     public func invalidate(url: URL) {
+        urlGenerations[url, default: 0] &+= 1
         if let versions = cachedVersions.removeValue(forKey: url) {
             for version in versions {
                 let key = FrameImageKey(url: url, version: version)
@@ -151,17 +208,17 @@ public final class FrameImageCache {
                 displayImages.remove(key)
             }
         }
-        latestVersion.removeValue(forKey: url)
         for (loadKey, load) in inflight where loadKey.key.url == url {
             detach(load)
         }
     }
 
     public func removeAll() {
+        thumbnailEpoch &+= 1
+        displayEpoch &+= 1
         thumbnails.removeAll()
         displayImages.removeAll()
         cachedVersions.removeAll()
-        latestVersion.removeAll()
         for load in Array(inflight.values) { detach(load) }
         prefetching.removeAll()
     }
@@ -173,12 +230,14 @@ public final class FrameImageCache {
     public func handleMemoryPressure(_ level: MemoryPressureLevel) {
         switch level {
         case .warning:
-            displayImages.trim(toCost: displayImages.totalCost / 2)
+            forgetIfAbsent(displayImages.trim(toCost: displayImages.totalCost / 2))
         case .critical:
+            let dropped = displayImages.keysByRecency
             displayImages.removeAll()
+            forgetIfAbsent(dropped)
             for load in prefetching.values where load.demand == 0 { cancel(load) }
             prefetching.removeAll()
-            thumbnails.trim(toCost: thumbnails.totalCost / 2)
+            forgetIfAbsent(thumbnails.trim(toCost: thumbnails.totalCost / 2))
         }
     }
 
@@ -191,6 +250,8 @@ public final class FrameImageCache {
 
     var pendingPrefetchCount: Int { prefetching.values.filter { !$0.finished }.count }
     var inflightCount: Int { inflight.count }
+    /// URLs with an index entry (tests: the index must not outgrow the caches).
+    var indexedURLCount: Int { cachedVersions.count }
 
     /// Waits until every load currently in flight has finished (tests).
     func waitForPendingLoads() async {
@@ -200,6 +261,13 @@ public final class FrameImageCache {
     }
 
     // MARK: Loads
+
+    private func currentGeneration(_ loadKey: LoadKey) -> Generation {
+        Generation(
+            url: urlGenerations[loadKey.key.url] ?? 0,
+            epoch: loadKey.kind == .display ? displayEpoch : thumbnailEpoch
+        )
+    }
 
     private func existingOrNewLoad(_ loadKey: LoadKey, priority: DecodePriority) -> Load {
         if let load = inflight[loadKey] {
@@ -212,18 +280,26 @@ public final class FrameImageCache {
         }
         nextLoadID += 1
         loadsStarted += 1
-        let load = Load(id: nextLoadID, loadKey: loadKey, priority: priority)
+        let load = Load(id: nextLoadID, loadKey: loadKey, generation: currentGeneration(loadKey), priority: priority)
         inflight[loadKey] = load
 
         let url = loadKey.key.url
+        let colorSpace = targetColorSpace
+        let hook = decodeHookForTesting
         let work: @Sendable () -> CGImage?
         switch loadKey.kind {
         case .thumbnail:
             let maxPixel = thumbnailMaxPixel
-            work = { FrameDecoder.thumbnail(at: url, maxPixel: maxPixel) }
+            work = {
+                hook?(url)
+                return FrameDecoder.thumbnail(at: url, maxPixel: maxPixel, colorSpace: colorSpace)
+            }
         case .display:
             let maxPixel = displayMaxPixel
-            work = { FrameDecoder.displayImage(at: url, maxPixel: maxPixel) }
+            work = {
+                hook?(url)
+                return FrameDecoder.displayImage(at: url, maxPixel: maxPixel, colorSpace: colorSpace)
+            }
         }
         let gate = gate, id = load.id
         let taskPriority: TaskPriority = priority == .prefetch ? .utility : .userInitiated
@@ -285,37 +361,55 @@ public final class FrameImageCache {
         let isTracked = inflight[load.loadKey] === load
         if isTracked { inflight.removeValue(forKey: load.loadKey) }
         if prefetching[key] === load { prefetching.removeValue(forKey: key) }
-        guard isTracked, let image = outcome.image, isCurrent(key) else { return }
+        guard isTracked, load.generation == currentGeneration(load.loadKey), let image = outcome.image else { return }
         let cost = FrameDecoder.byteCost(of: image)
+        let evicted: [FrameImageKey]
         switch load.loadKey.kind {
-        case .thumbnail: thumbnails.insert(image, for: key, cost: cost)
-        case .display: displayImages.insert(image, for: key, cost: cost)
+        case .thumbnail: evicted = thumbnails.insert(image, for: key, cost: cost)
+        case .display: evicted = displayImages.insert(image, for: key, cost: cost)
         }
         cachedVersions[key.url, default: []].insert(key.version)
+        forgetIfAbsent(evicted)
     }
 
-    // MARK: Versions
+    // MARK: Parameter changes
 
-    /// Records `key.version` for its URL; a newer version evicts all older cached versions of that URL.
-    private func noteVersion(_ key: FrameImageKey) {
-        if let latest = latestVersion[key.url], latest >= key.version { return }
-        latestVersion[key.url] = key.version
-        guard var versions = cachedVersions[key.url] else { return }
-        for version in versions where version < key.version {
-            let old = FrameImageKey(url: key.url, version: version)
-            thumbnails.remove(old)
-            displayImages.remove(old)
-            versions.remove(version)
-        }
+    private func resetDisplayImages() {
+        displayEpoch &+= 1
+        let dropped = displayImages.keysByRecency
+        displayImages.removeAll()
+        forgetIfAbsent(dropped)
+        for (loadKey, load) in inflight where loadKey.kind == .display { detach(load) }
+        prefetching.removeAll()
+    }
+
+    private func resetThumbnails() {
+        thumbnailEpoch &+= 1
+        let dropped = thumbnails.keysByRecency
+        thumbnails.removeAll()
+        forgetIfAbsent(dropped)
+        for (loadKey, load) in inflight where loadKey.kind == .thumbnail { detach(load) }
+    }
+
+    // MARK: Index
+
+    private func forgetIfAbsent(_ keys: [FrameImageKey]) {
+        for key in keys { forgetIfAbsent(key) }
+    }
+
+    private func forgetIfAbsent(_ key: FrameImageKey) {
+        guard !thumbnails.contains(key), !displayImages.contains(key),
+              var versions = cachedVersions[key.url] else { return }
+        versions.remove(key.version)
         cachedVersions[key.url] = versions.isEmpty ? nil : versions
-        for (loadKey, load) in inflight where loadKey.key.url == key.url && loadKey.key.version < key.version {
-            if load.demand == 0 { cancel(load) }
-        }
     }
 
-    private func isCurrent(_ key: FrameImageKey) -> Bool {
-        guard let latest = latestVersion[key.url] else { return true }
-        return key.version >= latest
+    private static func sameColorSpace(_ a: CGColorSpace?, _ b: CGColorSpace?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (a?, b?): return a === b || CFEqual(a, b)
+        default: return false
+        }
     }
 
     // MARK: Memory pressure

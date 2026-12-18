@@ -12,6 +12,8 @@ public final class TakeStore {
     public private(set) var frames: [FrameRecord] = []
     /// What the last open / reload found and fixed.
     public private(set) var reconciliation = ReconciliationReport()
+    /// Playback and onion-skin settings, stored in take.json. Not undoable.
+    public private(set) var settings = TakeSettings()
 
     @ObservationIgnored var fingerprints: [UUID: FileFingerprint] = [:]
     @ObservationIgnored var nextContentVersion = 1
@@ -23,6 +25,8 @@ public final class TakeStore {
     @ObservationIgnored var trashLog: [URL] = []
     /// Set once the current `apply` has changed something on disk.
     @ObservationIgnored var mutationStarted = false
+    /// Parts of take.json this version does not understand, written back on every save.
+    @ObservationIgnored var indexExtras = IndexExtras()
 
     /// Creates the folder if needed, recovers an interrupted operation, reconciles with disk.
     public init(directory: URL) throws {
@@ -47,6 +51,23 @@ public final class TakeStore {
     /// Addition: where retakes keep previous versions.
     public var historyDirectory: URL {
         directory.appendingPathComponent(".history", isDirectory: true)
+    }
+
+    /// Stores new settings in take.json (values are clamped to their ranges). Frames are untouched.
+    /// Not undoable. Each call rewrites take.json, so callers should coalesce rapid changes.
+    public func updateSettings(_ newSettings: TakeSettings) throws {
+        var value = newSettings
+        value.clamp()
+        guard value != settings else { return }
+        var stored: [String: StoredFrame] = [:]
+        stored.reserveCapacity(frames.count)
+        for frame in frames {
+            stored[frame.fileName] = StoredFrame(record: frame, fingerprint: fingerprints[frame.id])
+        }
+        try wrapIO {
+            try saveIndex(TakeIndex(nextContentVersion: nextContentVersion, frames: stored, settings: value))
+        }
+        settings = value
     }
 
     /// Re-reconciles from disk (disk wins). Also completes an interrupted operation.
@@ -98,6 +119,10 @@ public final class TakeStore {
 
     func install(report: ReconciliationReport) {
         reconciliation = report
+    }
+
+    func install(settings newSettings: TakeSettings) {
+        if settings != newSettings { settings = newSettings }
     }
 
     // MARK: - Helpers

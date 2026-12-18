@@ -2,6 +2,7 @@ import AppKit
 import CameraKit
 import FrameCache
 import Observation
+import Playback
 import ProjectStore
 
 /// What the strip has selected. `focus` is the frame the canvas shows; `nil` is the live slot
@@ -29,6 +30,18 @@ struct FrameItem: Equatable, Sendable {
     let key: FrameImageKey
 }
 
+/// An onion-skin layer: a neighbouring frame and its opacity.
+struct OnionFrame: Equatable, Sendable {
+    let key: FrameImageKey
+    let opacity: Float
+}
+
+/// Receives the playing frame without going through SwiftUI (once per displayed frame).
+@MainActor
+protocol PlayheadFollowing: AnyObject {
+    func setPlayhead(_ index: Int?)
+}
+
 /// The project workspace: camera sources, the open project's take, selection and undoable
 /// frame operations. M2 uses one fixed take; M4 adds the scene/take explorer.
 @MainActor
@@ -38,8 +51,8 @@ final class WorkspaceModel {
         case live
         /// A selected frame, by index.
         case frame(Int)
-        /// M3: playback. Not produced yet; the canvas treats it like `.frame`.
-        case playback(Int)
+        /// Playback is running; the frame shown is `playback.currentIndex`.
+        case playback
     }
 
     struct StatusMessage: Identifiable {
@@ -53,17 +66,21 @@ final class WorkspaceModel {
     nonisolated static let stripHeightDefaultsKey = "timelineThumbnailHeight"
     nonisolated static let stripHeightRange: ClosedRange<Double> = 48...160
 
-    let registry = CameraSourceRegistry()
+    let registry: CameraSourceRegistry
     let cache = FrameImageCache()
-    /// Canvas-ready (screen colour-matched) display images, on top of `cache`.
-    let canvasImages: CanvasImageProvider
+    let playback: PlaybackController
     var selectedSourceID: String?
 
     private(set) var projectRoot: URL?
     private(set) var store: TakeStore?
     /// Mirror of `store.frames` with cache keys, rebuilt after every change.
     private(set) var items: [FrameItem] = []
-    private(set) var selection: FrameSelection = .live
+    private(set) var selection: FrameSelection = .live {
+        didSet {
+            // Decode the neighbours of the shown frame ahead of time, so stepping stays instant.
+            if let focus = selection.focus, focus != oldValue.focus { prefetchAround(focus) }
+        }
+    }
     private(set) var isCapturing = false
     /// Thumbnail height in the strip, in points.
     private(set) var stripThumbnailHeight: Double
@@ -72,18 +89,36 @@ final class WorkspaceModel {
     var message: StatusMessage?
     /// Shown once after opening a take whose folder disagreed with its metadata.
     var reconciliationNotice: ReconciliationReport?
+    /// The open take's playback and onion-skin settings (saved to take.json shortly after a change).
+    private(set) var settings = TakeSettings()
+    /// Bumped when display images must be requested again (new size or colour space).
+    private(set) var displayGeneration = 0
 
     /// The window's undo manager, set by the window when it appears.
     @ObservationIgnored weak var undoManager: UndoManager?
-    @ObservationIgnored private var identities: [URL: FrameIdentity] = [:]
-
-    private struct FrameIdentity: Equatable {
-        let id: UUID
-        let version: Int
-    }
+    /// The canvas (display-link view for playback, target for playback frames).
+    @ObservationIgnored weak var canvasView: CanvasView?
+    /// The strip, which highlights and follows the playing frame.
+    @ObservationIgnored weak var stripPlayhead: (any PlayheadFollowing)?
+    /// Cache key of every frame by id, to find frames that were removed or got new content.
+    @ObservationIgnored private var keysByID: [UUID: FrameImageKey] = [:]
+    /// Selection when playback started (restored by `.returnToStart`).
+    @ObservationIgnored private var playbackOrigin: FrameSelection?
+    /// Display size / colour space that arrived during playback (applying it clears decoded images).
+    @ObservationIgnored private var pendingDisplayTarget: (maxPixel: Int, colorSpace: CGColorSpace?)?
+    @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var terminateObserver: NSObjectProtocol?
 
     init() {
-        canvasImages = CanvasImageProvider(cache: cache)
+        #if DEBUG
+        // Development: `-MockCameraFolder <path>` makes the mock camera show that folder's images.
+        let mockFolder = UserDefaults.standard.string(forKey: "MockCameraFolder").map { URL(fileURLWithPath: $0) }
+        registry = CameraSourceRegistry(mockFolder: mockFolder)
+        if mockFolder != nil { selectedSourceID = registry.mock.id }
+        #else
+        registry = CameraSourceRegistry()
+        #endif
+        playback = PlaybackController(cache: cache)
         let savedHeight = UserDefaults.standard.double(forKey: Self.stripHeightDefaultsKey)
         stripThumbnailHeight = savedHeight > 0 ? Self.stripHeightRange.clamp(savedHeight) : 72
         if let path = UserDefaults.standard.string(forKey: Self.projectDefaultsKey) {
@@ -94,6 +129,13 @@ final class WorkspaceModel {
             }
         }
         registry.start()
+        playback.onFrame = { [weak self] index, image in self?.playbackShowed(index, image: image) }
+        playback.onFinish = { [weak self] index in self?.endPlayback(selecting: index) }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveSettingsNow() }
+        }
     }
 
     // MARK: Derived state
@@ -109,6 +151,7 @@ final class WorkspaceModel {
     var liveIndex: Int { items.count }
 
     var canvasMode: CanvasMode {
+        if playback.isPlaying { return .playback }
         if let focus = selection.focus, focus < items.count { return .frame(focus) }
         return .live
     }
@@ -119,6 +162,8 @@ final class WorkspaceModel {
     }
 
     var canRetake: Bool { canCapture && selection.singleFrame != nil }
+    var canPlay: Bool { !items.isEmpty }
+    var isPlaying: Bool { playback.isPlaying }
     var canDuplicate: Bool { store != nil && selection.singleFrame != nil }
     var canDelete: Bool { store != nil && !selection.frames.isEmpty }
     var hasProject: Bool { store != nil }
@@ -188,13 +233,15 @@ final class WorkspaceModel {
 
     func openProject(at root: URL) {
         let directory = root.appendingPathComponent(Self.takeRelativePath, isDirectory: true)
+        interruptPlayback()
+        saveSettingsNow()
         do {
             let store = try TakeStore(directory: directory)
             undoManager?.removeAllActions(withTarget: self)
             cache.removeAll()
-            canvasImages.removeAll()
             projectRoot = root
             self.store = store
+            settings = store.settings
             selection = .live
             rebuildItems()
             reconciliationNotice = store.reconciliation.isClean ? nil : store.reconciliation
@@ -207,9 +254,12 @@ final class WorkspaceModel {
     /// Re-reads the take from disk (disk wins). Undo history is cleared: it may no longer apply.
     func reloadTake() {
         guard let store else { return }
+        interruptPlayback()
+        saveSettingsNow()
         do {
             try store.reload()
             undoManager?.removeAllActions(withTarget: self)
+            settings = store.settings
             rebuildItems()
             selection = clamped(selection)
             reconciliationNotice = store.reconciliation.isClean ? nil : store.reconciliation
@@ -221,24 +271,37 @@ final class WorkspaceModel {
     private func rebuildItems() {
         guard let store else {
             items = []
-            identities = [:]
+            keysByID = [:]
             return
         }
         var newItems: [FrameItem] = []
-        var newIdentities: [URL: FrameIdentity] = [:]
+        var newKeys: [UUID: FrameImageKey] = [:]
         newItems.reserveCapacity(store.frames.count)
+        newKeys.reserveCapacity(store.frames.count)
         for frame in store.frames {
-            let url = store.url(of: frame)
-            newItems.append(FrameItem(id: frame.id, key: FrameImageKey(url: url, version: frame.contentVersion)))
-            newIdentities[url] = FrameIdentity(id: frame.id, version: frame.contentVersion)
+            let key = FrameImageKey(url: store.url(of: frame), version: frame.contentVersion)
+            newItems.append(FrameItem(id: frame.id, key: key))
+            newKeys[frame.id] = key
         }
-        // Renumbering moves a different frame onto a URL without changing its contentVersion,
-        // so the cache would serve the old pixels for that key. Drop every URL whose frame changed.
-        for (url, identity) in identities where newIdentities[url] != identity {
-            cache.invalidate(url: url)
-            canvasImages.invalidate(url: url)
+        // Keys are exact ((url, contentVersion) never names two images), so nothing cached is ever
+        // wrong and no blanket invalidation is needed:
+        // - renumbered frames (same content, new file name) have their images re-filed under the
+        //   new key, so an insert or delete decodes nothing again;
+        // - frames that were removed or got new content are dropped early, to free memory, but only
+        //   when no current frame uses that file name (invalidate(url:) drops every key of a URL);
+        //   otherwise their stale keys just age out of the LRU.
+        var moves: [FrameImageMove] = []
+        for (id, newKey) in newKeys {
+            if let oldKey = keysByID[id], oldKey.version == newKey.version, oldKey.url != newKey.url {
+                moves.append(FrameImageMove(from: oldKey, to: newKey.url))
+            }
         }
-        identities = newIdentities
+        cache.applyMoves(moves)
+        let liveURLs = Set(newItems.map(\.key.url))
+        for (id, oldKey) in keysByID where newKeys[id]?.version != oldKey.version && !liveURLs.contains(oldKey.url) {
+            cache.invalidate(url: oldKey.url)
+        }
+        keysByID = newKeys
         if items != newItems { items = newItems }
     }
 
@@ -252,6 +315,7 @@ final class WorkspaceModel {
     }
 
     private func startCapture(retaking frameID: UUID?) {
+        interruptPlayback()
         guard canCapture, let source = selectedSource, let store, let root = projectRoot else { return }
         let format = captureFormat(for: source)
         isCapturing = true
@@ -298,11 +362,13 @@ final class WorkspaceModel {
     // MARK: Frame operations
 
     func duplicateSelected() {
+        interruptPlayback()
         guard canDuplicate, let index = selection.singleFrame else { return }
         run(.duplicate(at: index))
     }
 
     func deleteSelected() {
+        interruptPlayback()
         guard canDelete else { return }
         run(.delete(at: selection.frames))
     }
@@ -318,6 +384,7 @@ final class WorkspaceModel {
     private func perform(_ operation: FrameOperation, actionName: String? = nil,
                          selectionAfter: FrameSelection? = nil) throws {
         guard let store else { return }
+        interruptPlayback()
         let name = actionName ?? operation.actionName
         let before = selection
         let applied = try store.apply(operation)
@@ -374,6 +441,7 @@ final class WorkspaceModel {
     /// always selected on its own.
     func click(stripIndex index: Int, modifiers: NSEvent.ModifierFlags) {
         guard index >= 0 else { return }
+        interruptPlayback()
         if index >= items.count {
             selection = .live
             return
@@ -399,12 +467,17 @@ final class WorkspaceModel {
 
     func selectFrame(_ index: Int) {
         guard items.indices.contains(index) else { return }
+        interruptPlayback()
         selection = .single(index)
     }
 
-    func showLive() { selection = .live }
+    func showLive() {
+        interruptPlayback()
+        selection = .live
+    }
 
     func stepBackward() {
+        interruptPlayback(selectingCurrentFrame: true)
         if let focus = selection.focus {
             selectFrame(max(focus - 1, 0))
         } else if !items.isEmpty {
@@ -413,6 +486,7 @@ final class WorkspaceModel {
     }
 
     func stepForward() {
+        interruptPlayback(selectingCurrentFrame: true)
         guard let focus = selection.focus else { return }
         if focus + 1 < items.count { selectFrame(focus + 1) } else { showLive() }
     }
@@ -421,10 +495,12 @@ final class WorkspaceModel {
         if !items.isEmpty { selectFrame(0) }
     }
 
-    /// Decodes the neighbours of the shown frame ahead of time, so stepping stays instant.
+    /// Decodes the neighbours of the shown frame ahead of time (called when the focus moves).
     func prefetchAround(_ index: Int) {
+        // Playback keeps its own look-ahead; a prefetch here would cancel it.
+        guard !playback.isPlaying else { return }
         let keys = [index + 1, index - 1, index + 2].compactMap { key(at: $0) }
-        canvasImages.prefetch(keys)
+        cache.prefetchDisplayImages(keys)
     }
 
     // MARK: Timeline zoom
@@ -444,6 +520,204 @@ final class WorkspaceModel {
         guard clampedHeight != stripThumbnailHeight else { return }
         stripThumbnailHeight = clampedHeight
         UserDefaults.standard.set(clampedHeight, forKey: Self.stripHeightDefaultsKey)
+    }
+
+    // MARK: Playback
+
+    /// Space: plays from the selection, or pauses (stops and selects per the stop behaviour).
+    func togglePlayback() {
+        if playback.isPlaying { stopPlayback() } else { startPlayback() }
+    }
+
+    /// Plays from the selected frame; with live selected, per `liveStart`.
+    func startPlayback(from index: Int? = nil, options: PlaybackOptions? = nil) {
+        guard !playback.isPlaying, !items.isEmpty, let view = canvasView, view.window != nil else { return }
+        let count = items.count
+        let start: Int
+        if let index {
+            start = min(max(index, 0), count - 1)
+        } else if let focus = selection.focus {
+            start = min(focus, count - 1)
+        } else {
+            switch settings.playback.liveStart {
+            case .fromFirstFrame: start = 0
+            case .lastFrames: start = max(0, count - settings.playback.liveStartFrameCount)
+            }
+        }
+        playbackOrigin = selection
+        playback.play(keys: items.map(\.key), from: start, options: options ?? playbackOptions, displayLinkView: view)
+    }
+
+    /// Space while playing, Esc, the pause button: stops and selects per the stop behaviour.
+    func stopPlayback() {
+        guard playback.isPlaying else { return }
+        endPlayback(selecting: playback.stop())
+    }
+
+    /// Selection changes, captures and operations stop playback first. The selection goes back to
+    /// what it was when playback started (what the menus refer to), or to the frame on screen.
+    private func interruptPlayback(selectingCurrentFrame: Bool = false) {
+        guard playback.isPlaying else { return }
+        let current = playback.currentIndex
+        playback.stop()
+        finishPlayback()
+        if selectingCurrentFrame, let current, items.indices.contains(current) {
+            selection = .single(current)
+        }
+    }
+
+    /// Natural end (non-looping), or a stop: `index` is what the controller suggests per stopBehavior.
+    private func endPlayback(selecting index: Int?) {
+        let origin = finishPlayback()
+        switch settings.playback.stopBehavior {
+        case .returnToStart:
+            if let origin { selection = clamped(origin) }
+        case .stayOnCurrent:
+            if let index, items.indices.contains(index) { selection = .single(index) }
+        }
+    }
+
+    /// Restores the canvas and strip, applies deferred display changes, logs the run.
+    @discardableResult
+    private func finishPlayback() -> FrameSelection? {
+        let origin = playbackOrigin
+        playbackOrigin = nil
+        stripPlayhead?.setPlayhead(nil)
+        let stats = playback.stats
+        Self.log("playback: \(stats.framesShown) frames shown, \(stats.framesLate) late, max lateness "
+                 + String(format: "%.1f", stats.maxLatenessMs) + " ms")
+        if let pending = pendingDisplayTarget {
+            pendingDisplayTarget = nil
+            updateDisplayTarget(maxPixel: pending.maxPixel, colorSpace: pending.colorSpace)
+        }
+        return origin
+    }
+
+    /// Once per displayed frame, straight to the canvas layer and the strip (no SwiftUI).
+    private func playbackShowed(_ index: Int, image: CGImage?) {
+        guard playback.isPlaying else { return }
+        canvasView?.showPlaybackFrame(image, key: key(at: index))
+        stripPlayhead?.setPlayhead(index)
+    }
+
+    var playbackOptions: PlaybackOptions {
+        let stored = settings.playback
+        var options = PlaybackOptions()
+        options.fps = stored.fps
+        options.loop = stored.loop
+        options.stopBehavior = PlaybackStopBehavior(rawValue: stored.stopBehavior.rawValue) ?? .returnToStart
+        options.liveStart = PlaybackLiveStart(rawValue: stored.liveStart.rawValue) ?? .lastFrames
+        options.liveStartFrameCount = stored.liveStartFrameCount
+        return options
+    }
+
+    /// Maps Playback's options back onto the stored settings (fields are identical).
+    static func playbackSettings(_ options: PlaybackOptions) -> PlaybackSettings {
+        PlaybackSettings(
+            fps: options.fps, loop: options.loop,
+            stopBehavior: PlaybackSettings.StopBehavior(rawValue: options.stopBehavior.rawValue) ?? .returnToStart,
+            liveStart: PlaybackSettings.LiveStart(rawValue: options.liveStart.rawValue) ?? .lastFrames,
+            liveStartFrameCount: options.liveStartFrameCount)
+    }
+
+    // MARK: Onion skin
+
+    func toggleOnionSkin() {
+        updateSettings { $0.onionSkin.enabled.toggle() }
+    }
+
+    /// Layers to draw over the canvas, farthest first (so nearer frames end up on top). Live mode:
+    /// the last `framesBefore` frames. Selected frame: `framesBefore` before and `framesAfter` after.
+    /// None during playback.
+    var onionFrames: [OnionFrame] {
+        let onion = settings.onionSkin
+        guard onion.enabled, !items.isEmpty else { return [] }
+        var entries: [(index: Int, distance: Int)] = []
+        switch canvasMode {
+        case .playback:
+            return []
+        case .live:
+            for k in stride(from: 1, through: onion.framesBefore, by: 1) where items.count - k >= 0 {
+                entries.append((items.count - k, k))
+            }
+        case .frame(let focus):
+            for k in stride(from: 1, through: onion.framesBefore, by: 1) where focus - k >= 0 {
+                entries.append((focus - k, k))
+            }
+            for k in stride(from: 1, through: onion.framesAfter, by: 1) where focus + k < items.count {
+                entries.append((focus + k, k))
+            }
+        }
+        return entries
+            .sorted { $0.distance != $1.distance ? $0.distance > $1.distance : $0.index < $1.index }
+            .compactMap { entry in
+                let opacity = Float(onion.opacity(atDistance: entry.distance))
+                guard opacity > 0.001 else { return nil }
+                return OnionFrame(key: items[entry.index].key, opacity: opacity)
+            }
+    }
+
+    // MARK: Settings
+
+    /// Changes the take's settings now and saves them to take.json shortly after (rapid changes,
+    /// such as dragging a slider, are coalesced into one write). Not undoable.
+    func updateSettings(_ change: (inout TakeSettings) -> Void) {
+        var next = settings
+        change(&next)
+        next.clamp()
+        guard next != settings else { return }
+        let playbackChanged = next.playback != settings.playback
+        settings = next
+        if playbackChanged, playback.isPlaying { playback.update(options: playbackOptions) }
+        guard store != nil else { return }
+        settingsSaveTask?.cancel()
+        settingsSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            self?.saveSettingsNow()
+        }
+    }
+
+    /// Writes pending settings to the open take (before switching takes, and on quit).
+    func saveSettingsNow() {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
+        guard let store, store.settings != settings else { return }
+        do {
+            try store.updateSettings(settings)
+        } catch {
+            show("Couldn’t save the take’s settings: \(error.localizedDescription)", error: true)
+        }
+    }
+
+    // MARK: Display target
+
+    /// The canvas's needs: display images no larger than `maxPixel` on their long side, rendered in
+    /// the screen's colour space (so Core Animation draws them without converting on the main
+    /// thread). Applying a change drops decoded display images, so it waits while playing.
+    func updateDisplayTarget(maxPixel: Int, colorSpace: CGColorSpace?) {
+        if playback.isPlaying {
+            pendingDisplayTarget = (maxPixel, colorSpace)
+            return
+        }
+        var changed = false
+        if let colorSpace, cache.targetColorSpace.map({ $0 != colorSpace }) ?? true {
+            cache.targetColorSpace = colorSpace
+            changed = true
+        }
+        if maxPixel != cache.displayMaxPixel {
+            cache.displayMaxPixel = maxPixel
+            changed = true
+        }
+        if changed {
+            let spaceName = colorSpace.map { ($0.name as String?) ?? String(describing: $0) } ?? "file colour spaces"
+            Self.log("display target: \(maxPixel) px, \(spaceName)")
+            displayGeneration += 1
+        }
+    }
+
+    nonisolated static func log(_ text: String) {
+        FileHandle.standardError.write(Data(("[Stillframe] " + text + "\n").utf8))
     }
 
     // MARK: Messages
